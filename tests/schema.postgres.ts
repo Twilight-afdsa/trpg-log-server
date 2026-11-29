@@ -11,6 +11,12 @@ const schema = readFileSync(
 const seed = readFileSync(path.join(__dirname, "../supabase/seed.sql"), "utf8");
 const adminId = "11111111-1111-4111-8111-111111111111";
 const userId = "22222222-2222-4222-8222-222222222222";
+const tables = [
+  "categories", "events", "poll_dates", "poll_members", "poll_responses",
+  "polls", "profiles", "records", "sessions",
+];
+// 로컬 검사에만 Supabase Auth의 역할·계정 테이블을 준비합니다.
+// 실제 Supabase 프로젝트에는 이 구조가 이미 제공됩니다.
 const authBootstrap = `create role anon; create role authenticated; create role service_role bypassrls;
   create schema auth; create table auth.users(id uuid primary key,email text,raw_user_meta_data jsonb,raw_app_meta_data jsonb);`;
 let db: PGlite;
@@ -21,7 +27,8 @@ before(async () => {
 });
 beforeEach(async () => {
   await db.exec(
-    "reset role; drop function if exists public.fail_approval() cascade; truncate auth.users,public.profiles,public.submissions,public.restaurants restart identity cascade;",
+    `reset role; drop function if exists public.fail_update() cascade;
+    truncate auth.users,${tables.map((t) => `public.${t}`).join(",")} restart identity cascade;`,
   );
   await db.exec(seed);
   await db.query(
@@ -37,41 +44,86 @@ after(async () => {
   await db?.close();
 });
 
-test("빈 DB에 구조와 기본 맛집을 만들고 재실행해도 데이터·프로필을 보존한다", async () => {
+async function one<T>(sql: string, params: unknown[] = []) {
+  return (await db.query<T>(sql, params)).rows[0];
+}
+async function count(table: string) {
+  return Number(
+    (await one<{ n: number }>(`select count(*)::int as n from public.${table}`))
+      .n,
+  );
+}
+async function createSession(owner = userId) {
+  return (
+    await one<{ id: number }>(
+      "insert into public.sessions(owner_id,title) values ($1,'캠페인') returning id",
+      [owner],
+    )
+  ).id;
+}
+async function createPoll(owner = userId) {
+  const poll = await one<{ id: number }>(
+    "insert into public.polls(owner_id,title) values ($1,'조율') returning id",
+    [owner],
+  );
+  const dates = await db.query<{ id: number }>(
+    "insert into public.poll_dates(poll_id,poll_date) values ($1,'2026-12-05'),($1,'2026-12-06') returning id",
+    [poll.id],
+  );
+  const member = await one<{ id: number }>(
+    "insert into public.poll_members(poll_id,name) values ($1,'멤버A') returning id",
+    [poll.id],
+  );
+  return { id: poll.id, dateIds: dates.rows.map((r) => r.id), memberId: member.id };
+}
+async function createEvent(owner = userId, sessionId: number | null = null) {
+  return (
+    await one<{ id: number }>(
+      "insert into public.events(owner_id,session_id,title,event_date,start_time) values ($1,$2,'회차','2026-12-01','20:00') returning id",
+      [owner, sessionId],
+    )
+  ).id;
+}
+
+test("빈 DB에 테이블 9개를 만들고 재실행해도 데이터·프로필을 보존한다", async () => {
   const fresh = new PGlite();
   const id = "55555555-5555-4555-8555-555555555555";
   try {
-    // 로컬 검사에만 Supabase Auth의 역할·계정 테이블을 준비합니다.
-    // 실제 Supabase 프로젝트에는 이 구조가 이미 제공됩니다.
     await fresh.exec(authBootstrap);
     await fresh.query(
       `insert into auth.users values ($1,'before-schema@example.test','{"name":"등록 사용자","user_type":"admin"}','{"provider":"email"}')`,
       [id],
     );
     await fresh.exec(schema);
-    const tables = await fresh.query<{ table_name: string }>(
+    const result = await fresh.query<{ table_name: string }>(
       "select table_name from information_schema.tables where table_schema='public' order by table_name",
     );
-    assert.deepEqual(tables.rows.map((row) => row.table_name), [
-      "profiles", "restaurants", "submissions",
-    ]);
-    const profile = await fresh.query<{ id: string; user_type: string }>(
-      "select id,user_type from public.profiles where id=$1", [id],
+    assert.deepEqual(result.rows.map((row) => row.table_name), tables);
+    const profile = await fresh.query<{ user_type: string; play_role: string }>(
+      "select user_type,play_role from public.profiles where id=$1",
+      [id],
     );
-    assert.equal(profile.rows[0].id, id);
     assert.equal(profile.rows[0].user_type, "user");
+    assert.equal(profile.rows[0].play_role, "both");
     await fresh.exec(seed);
-    assert.equal((await fresh.query("select * from public.restaurants")).rows.length, 3);
-    await fresh.exec("update public.restaurants set description='다시 실행해도 보존' where id=1");
+    await fresh.query(
+      "insert into public.categories(owner_id,name,color) values ($1,'정기','#ff8800')",
+      [id],
+    );
     await fresh.exec(schema);
     await fresh.exec(seed);
-    assert.equal((await fresh.query("select * from public.restaurants")).rows.length, 3);
-    assert.equal((await fresh.query<{ description: string }>(
-      "select description from public.restaurants where id=1",
-    )).rows[0].description, "다시 실행해도 보존");
+    assert.equal(
+      (await fresh.query("select * from public.categories")).rows.length,
+      1,
+    );
   } finally {
     await fresh.close();
   }
+});
+
+test("seed.sql은 아무 데이터도 넣지 않는다", async () => {
+  for (const table of tables.filter((t) => t !== "profiles"))
+    assert.equal(await count(table), 0);
 });
 
 test("이메일·이름이 없는 네이버 OIDC 사용자도 UUID 프로필을 만들고 이름을 보완할 수 있다", async () => {
@@ -80,167 +132,77 @@ test("이메일·이름이 없는 네이버 OIDC 사용자도 UUID 프로필을 
     `insert into auth.users values ($1,null,'{}','{"provider":"custom:naver"}')`,
     [id],
   );
-  const { rows } = await db.query<{
-    id: string;
-    email: string;
-    name: string;
-    provider: string;
-    user_type: string;
-  }>("select * from public.profiles where id=$1", [id]);
-  assert.equal(rows[0].id, id);
-  assert.equal(rows[0].email, "");
-  assert.equal(rows[0].name, "사용자");
-  assert.equal(rows[0].provider, "custom:naver");
-  assert.equal(rows[0].user_type, "user");
-  await db.query(
-    "update public.profiles set name='네이버 실습 사용자' where id=$1",
+  const row = await one<{ email: string; name: string; provider: string; user_type: string }>(
+    "select * from public.profiles where id=$1",
     [id],
   );
+  assert.equal(row.email, "");
+  assert.equal(row.name, "사용자");
+  assert.equal(row.provider, "custom:naver");
+  assert.equal(row.user_type, "user");
+  await db.query("update public.profiles set name='네이버 사용자' where id=$1", [id]);
   assert.equal(
-    (
-      await db.query<{ name: string }>(
-        "select name from public.profiles where id=$1",
-        [id],
-      )
-    ).rows[0].name,
-    "네이버 실습 사용자",
+    (await one<{ name: string }>("select name from public.profiles where id=$1", [id])).name,
+    "네이버 사용자",
   );
 });
-async function createSubmission() {
-  const { rows } = await db.query<{ id: number }>(
-    `insert into public.submissions(restaurant_name,category,location,submitter_id,submitter_name,submitter_email)
-    values ('제보 식당','한식','캠퍼스',$1,'사용자','user@example.test') returning id`,
-    [userId],
-  );
-  return rows[0].id;
-}
+
 test("Auth 트리거가 프로필을 생성하며 metadata로 관리자 권한을 얻을 수 없다", async () => {
   const id = "33333333-3333-4333-8333-333333333333";
   await db.query(
     `insert into auth.users values ($1,'injected@example.test','{"name":"관리자","user_type":"admin","userType":"admin"}','{"provider":"email"}')`,
     [id],
   );
-  const { rows } = await db.query<{ user_type: string; name: string }>(
+  const row = await one<{ user_type: string; name: string }>(
     "select * from public.profiles where id=$1",
     [id],
   );
-  assert.equal(rows[0].user_type, "user");
-  assert.equal(rows[0].name, "관리자");
+  assert.equal(row.user_type, "user");
+  assert.equal(row.name, "관리자");
 });
-test("스키마·seed 재실행이 기존 맛집과 관리자 역할을 보존한다", async () => {
-  await db.query(
-    "update public.restaurants set description='보존할 값' where id=1",
-  );
+
+test("스키마·seed 재실행이 관리자 역할과 일정을 보존한다", async () => {
+  const eventId = await createEvent();
   await db.exec(schema);
   await db.exec(seed);
   assert.equal(
-    (
-      await db.query<{ description: string }>(
-        "select description from public.restaurants where id=1",
-      )
-    ).rows[0].description,
-    "보존할 값",
-  );
-  assert.equal(
-    (
-      await db.query<{ user_type: string }>(
-        "select user_type from public.profiles where id=$1",
-        [adminId],
-      )
-    ).rows[0].user_type,
+    (await one<{ user_type: string }>("select user_type from public.profiles where id=$1", [adminId])).user_type,
     "admin",
   );
+  assert.equal(
+    (await one<{ id: number }>("select id from public.events where id=$1", [eventId])).id,
+    eventId,
+  );
 });
-test("서버 역할은 맛집을 수정할 수 있고 브라우저 역할은 테이블·RPC에 접근할 수 없다", async () => {
+
+test("브라우저 역할은 9개 테이블·RPC에 접근할 수 없고 서버 역할은 사용할 수 있다", async () => {
+  const rpcs = [
+    ["select public.set_foodmap_user_type($1,'admin')", [userId]],
+    ["select public.deactivate_foodmap_account($1)", [userId]],
+    ["select public.bulk_create_events($1,'t',null,null,'[]'::jsonb)", [userId]],
+    ["select public.create_recurring_events($1,'t',null,null,'2026-12-01','20:00',null,1,1)", [userId]],
+    ["select public.confirm_poll(1,$1,'[]'::jsonb)", [userId]],
+  ] as const;
   for (const role of ["anon", "authenticated"]) {
     await db.exec(`set role ${role}`);
-    for (const table of ["restaurants", "profiles", "submissions"])
-      await assert.rejects(db.query(`select * from public.${table}`), {
-        code: "42501",
-      });
-    await assert.rejects(
-      db.query("select public.set_foodmap_user_type($1,$2)", [userId, "admin"]),
-      { code: "42501" },
-    );
-    await assert.rejects(
-      db.query("select public.approve_foodmap_submission(1,$1)", [adminId]),
-      { code: "42501" },
-    );
+    for (const table of tables)
+      await assert.rejects(db.query(`select * from public.${table}`), { code: "42501" });
+    for (const [sql, params] of rpcs)
+      await assert.rejects(db.query(sql, [...params]), { code: "42501" });
     await db.exec("reset role");
   }
   await db.exec("set role service_role");
-  await db.query("update public.restaurants set name='수정 성공' where id=1");
-});
-test("승인하면 맛집·제보 상태가 함께 바뀌고 재호출은 같은 맛집을 반환한다", async () => {
-  const id = await createSubmission();
-  const first = await db.query<{ id: number }>(
-    "select * from public.approve_foodmap_submission($1,$2)",
-    [id, adminId],
-  );
-  const second = await db.query<{ id: number }>(
-    "select * from public.approve_foodmap_submission($1,$2)",
-    [id, adminId],
-  );
-  assert.equal(first.rows[0].id, second.rows[0].id);
-  assert.equal(
-    (await db.query("select * from public.restaurants")).rows.length,
-    4,
-  );
-  assert.equal(
-    (
-      await db.query<{ status: string }>(
-        "select status from public.submissions where id=$1",
-        [id],
-      )
-    ).rows[0].status,
-    "approved",
-  );
-});
-test("일반 사용자를 검토자로 전달하거나 거절된 제보를 승인할 수 없다", async () => {
-  const id = await createSubmission();
-  await assert.rejects(
-    db.query("select * from public.approve_foodmap_submission($1,$2)", [
-      id,
-      userId,
-    ]),
-    /REVIEWER_NOT_ADMIN/,
+  await db.query(
+    "insert into public.categories(owner_id,name,color) values ($1,'서버','#123456')",
+    [userId],
   );
   await db.query(
-    "update public.submissions set status='rejected' where id=$1",
-    [id],
+    "select * from public.create_recurring_events($1,'서버 일정',null,null,'2026-12-01','20:00',null,1,2)",
+    [userId],
   );
-  await assert.rejects(
-    db.query("select * from public.approve_foodmap_submission($1,$2)", [
-      id,
-      adminId,
-    ]),
-    /SUBMISSION_NOT_PENDING/,
-  );
+  assert.equal(await count("events"), 2);
 });
-test("승인 상태 저장이 실패하면 생성한 맛집도 롤백된다", async () => {
-  const id = await createSubmission();
-  await db.exec(`create function public.fail_approval() returns trigger language plpgsql as $$ begin raise exception 'forced failure'; end $$;
-    create trigger fail_approval before update on public.submissions for each row execute function public.fail_approval();`);
-  await assert.rejects(
-    db.query("select * from public.approve_foodmap_submission($1,$2)", [
-      id,
-      adminId,
-    ]),
-    /forced failure/,
-  );
-  assert.equal(
-    (await db.query("select * from public.restaurants")).rows.length,
-    3,
-  );
-  assert.equal(
-    (
-      await db.query<{ status: string }>(
-        "select status from public.submissions",
-      )
-    ).rows[0].status,
-    "pending",
-  );
-});
+
 test("마지막 관리자의 권한 해제·비활성화를 차단하고 다른 관리자가 있으면 변경한다", async () => {
   await assert.rejects(
     db.query("select public.set_foodmap_user_type($1,$2)", [adminId, "user"]),
@@ -250,36 +212,309 @@ test("마지막 관리자의 권한 해제·비활성화를 차단하고 다른 
     db.query("select public.deactivate_foodmap_account($1)", [adminId]),
     /LAST_ADMIN/,
   );
-  await db.query("select public.set_foodmap_user_type($1,$2)", [
-    userId,
-    "admin",
-  ]);
-  await db.query("select public.set_foodmap_user_type($1,$2)", [
-    adminId,
-    "user",
-  ]);
+  await db.query("select public.set_foodmap_user_type($1,$2)", [userId, "admin"]);
+  await db.query("select public.set_foodmap_user_type($1,$2)", [adminId, "user"]);
   await db.query("select public.deactivate_foodmap_account($1)", [adminId]);
   await assert.rejects(
     db.query("select public.set_foodmap_user_type($1,$2)", [adminId, "admin"]),
     /INACTIVE_USER/,
   );
 });
-test("DB가 ID를 생성하고 잘못된 평점·빈 이름·상태를 거절한다", async () => {
-  const { rows } = await db.query<{ id: number }>(
-    "insert into public.restaurants(name,category,location) values ('추가 식당','한식','캠퍼스') returning id",
+
+test("일괄 등록은 같은 series_id로 만들고 하나라도 실패하면 전체를 롤백한다", async () => {
+  const sessionId = await createSession();
+  const items = [
+    { event_date: "2026-12-03", start_time: "20:00", end_time: "23:00" },
+    { event_date: "2026-12-01", start_time: "21:00", end_time: "02:00" },
+  ];
+  const { rows } = await db.query<{ series_id: string; event_date: Date; session_id: number }>(
+    "select * from public.bulk_create_events($1,'일괄',$2,null,$3::jsonb)",
+    [userId, sessionId, JSON.stringify(items)],
   );
-  assert.equal(rows[0].id, 4);
+  assert.equal(rows.length, 2);
+  assert.equal(new Set(rows.map((r) => r.series_id)).size, 1);
+  assert.equal(rows[0].session_id, sessionId);
   await assert.rejects(
-    db.query("update public.restaurants set rating=6 where id=1"),
+    db.query("select * from public.bulk_create_events($1,'일괄',null,null,$2::jsonb)", [
+      userId,
+      JSON.stringify([...items, { event_date: "2026-12-09", start_time: null }]),
+    ]),
+    { code: "23502" },
+  );
+  await assert.rejects(
+    db.query("select * from public.bulk_create_events($1,'일괄',null,null,'[]'::jsonb)", [userId]),
+    /INVALID_ITEMS/,
+  );
+  const tooMany = Array.from({ length: 61 }, () => items[0]);
+  await assert.rejects(
+    db.query("select * from public.bulk_create_events($1,'일괄',null,null,$2::jsonb)", [
+      userId,
+      JSON.stringify(tooMany),
+    ]),
+    /INVALID_ITEMS/,
+  );
+  assert.equal(await count("events"), 2);
+});
+
+test("일정 RPC는 다른 사람의 세션·카테고리와 비활성 계정을 거절한다", async () => {
+  const otherSession = await createSession(adminId);
+  const otherCategory = (
+    await one<{ id: number }>(
+      "insert into public.categories(owner_id,name,color) values ($1,'남의 것','#000000') returning id",
+      [adminId],
+    )
+  ).id;
+  const items = JSON.stringify([{ event_date: "2026-12-01", start_time: "20:00" }]);
+  await assert.rejects(
+    db.query("select * from public.bulk_create_events($1,'t',$2,null,$3::jsonb)", [userId, otherSession, items]),
+    /SESSION_NOT_FOUND/,
+  );
+  await assert.rejects(
+    db.query("select * from public.create_recurring_events($1,'t',null,$2,'2026-12-01','20:00',null,1,3)", [userId, otherCategory]),
+    /CATEGORY_NOT_FOUND/,
+  );
+  await db.query("update public.profiles set is_active=false where id=$1", [userId]);
+  await assert.rejects(
+    db.query("select * from public.bulk_create_events($1,'t',null,null,$2::jsonb)", [userId, items]),
+    /OWNER_NOT_ACTIVE/,
+  );
+  assert.equal(await count("events"), 0);
+});
+
+test("반복 등록은 매주·격주 N회만 만들고 범위를 벗어나면 거절한다", async () => {
+  const weekly = await db.query<{ d: string }>(
+    "select event_date::text as d from public.create_recurring_events($1,'매주',null,null,'2026-12-01','20:00','23:00',1,4)",
+    [userId],
+  );
+  assert.deepEqual(weekly.rows.map((r) => r.d), ["2026-12-01", "2026-12-08", "2026-12-15", "2026-12-22"]);
+  const biweekly = await db.query<{ d: string }>(
+    "select event_date::text as d from public.create_recurring_events($1,'격주',null,null,'2026-12-01','20:00',null,2,3)",
+    [userId],
+  );
+  assert.deepEqual(biweekly.rows.map((r) => r.d), ["2026-12-01", "2026-12-15", "2026-12-29"]);
+  for (const [weeks, times] of [[3, 2], [1, 0], [1, 53]])
+    await assert.rejects(
+      db.query("select * from public.create_recurring_events($1,'x',null,null,'2026-12-01','20:00',null,$2,$3)", [userId, weeks, times]),
+      /INVALID_ITEMS/,
+    );
+  assert.equal(await count("events"), 7);
+});
+
+test("조율 확정은 주최자만 하고, 일정을 만든 뒤 재호출하면 같은 일정을 반환한다", async () => {
+  const sessionId = await createSession();
+  const poll = await createPoll();
+  await db.query("update public.polls set session_id=$1 where id=$2", [sessionId, poll.id]);
+  const items = JSON.stringify(poll.dateIds.map((id) => ({ poll_date_id: id, start_time: "20:00" })));
+  await assert.rejects(
+    db.query("select * from public.confirm_poll($1,$2,$3::jsonb)", [poll.id, adminId, items]),
+    /NOT_OWNER/,
+  );
+  const first = await db.query<{ id: number; poll_id: number; session_id: number }>(
+    "select * from public.confirm_poll($1,$2,$3::jsonb)",
+    [poll.id, userId, items],
+  );
+  assert.equal(first.rows.length, 2);
+  assert.ok(first.rows.every((r) => r.poll_id === poll.id && r.session_id === sessionId));
+  assert.equal(
+    (await one<{ status: string }>("select status from public.polls where id=$1", [poll.id])).status,
+    "confirmed",
+  );
+  const second = await db.query<{ id: number }>(
+    "select * from public.confirm_poll($1,$2,$3::jsonb)",
+    [poll.id, userId, items],
+  );
+  assert.deepEqual(second.rows.map((r) => r.id), first.rows.map((r) => r.id));
+  assert.equal(await count("events"), 2);
+  await assert.rejects(
+    db.query("select * from public.confirm_poll(999,$1,$2::jsonb)", [userId, items]),
+    /POLL_NOT_FOUND/,
+  );
+});
+
+test("다른 조율의 날짜나 닫힌 조율은 확정할 수 없고 실패하면 일정도 롤백된다", async () => {
+  const poll = await createPoll();
+  const other = await createPoll();
+  await assert.rejects(
+    db.query("select * from public.confirm_poll($1,$2,$3::jsonb)", [
+      poll.id,
+      userId,
+      JSON.stringify([{ poll_date_id: other.dateIds[0], start_time: "20:00" }]),
+    ]),
+    /INVALID_ITEMS/,
+  );
+  await db.exec(`create function public.fail_update() returns trigger language plpgsql as $$ begin raise exception 'forced failure'; end $$;
+    create trigger fail_update before update on public.polls for each row execute function public.fail_update();`);
+  await assert.rejects(
+    db.query("select * from public.confirm_poll($1,$2,$3::jsonb)", [
+      poll.id,
+      userId,
+      JSON.stringify([{ poll_date_id: poll.dateIds[0], start_time: "20:00" }]),
+    ]),
+    /forced failure/,
+  );
+  assert.equal(await count("events"), 0);
+  await db.exec("drop function public.fail_update() cascade");
+  await db.query("update public.polls set status='closed' where id=$1", [poll.id]);
+  await assert.rejects(
+    db.query("select * from public.confirm_poll($1,$2,$3::jsonb)", [
+      poll.id,
+      userId,
+      JSON.stringify([{ poll_date_id: poll.dateIds[0], start_time: "20:00" }]),
+    ]),
+    /POLL_NOT_OPEN/,
+  );
+});
+
+test("조율 응답은 같은 조율의 멤버·날짜에만, 날짜마다 한 번만 저장된다", async () => {
+  const poll = await createPoll();
+  const other = await createPoll();
+  await db.query(
+    "insert into public.poll_responses(poll_id,member_id,poll_date_id,answer) values ($1,$2,$3,'yes')",
+    [poll.id, poll.memberId, poll.dateIds[0]],
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.poll_responses(poll_id,member_id,poll_date_id,answer) values ($1,$2,$3,'no')",
+      [poll.id, poll.memberId, poll.dateIds[0]],
+    ),
+    { code: "23505" },
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.poll_responses(poll_id,member_id,poll_date_id,answer) values ($1,$2,$3,'yes')",
+      [poll.id, other.memberId, poll.dateIds[1]],
+    ),
+    { code: "23503" },
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.poll_responses(poll_id,member_id,poll_date_id,answer) values ($1,$2,$3,'yes')",
+      [poll.id, poll.memberId, other.dateIds[0]],
+    ),
+    { code: "23503" },
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.poll_responses(poll_id,member_id,poll_date_id,answer) values ($1,$2,$3,'sure')",
+      [poll.id, poll.memberId, poll.dateIds[1]],
+    ),
     { code: "23514" },
   );
   await assert.rejects(
-    db.query("update public.restaurants set name=' ' where id=1"),
-    { code: "23514" },
+    db.query("insert into public.poll_members(poll_id,name) values ($1,'멤버A')", [poll.id]),
+    { code: "23505" },
   );
-  const id = await createSubmission();
+});
+
+test("CHECK·UNIQUE 제약이 잘못된 값을 거절하고 자정을 넘기는 일정은 허용한다", async () => {
+  await db.query(
+    "insert into public.categories(owner_id,name,color) values ($1,'정기','#ABCDEF')",
+    [userId],
+  );
   await assert.rejects(
-    db.query("update public.submissions set status='other' where id=$1", [id]),
+    db.query("insert into public.categories(owner_id,name,color) values ($1,'정기','#000000')", [userId]),
+    { code: "23505" },
+  );
+  await assert.rejects(
+    db.query("insert into public.categories(owner_id,name,color) values ($1,'색','red')", [userId]),
     { code: "23514" },
   );
+  await db.query(
+    "insert into public.events(owner_id,title,event_date,start_time,end_time) values ($1,'밤샘','2026-12-01','21:00','02:00')",
+    [userId],
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.events(owner_id,title,event_date,start_time,end_time) values ($1,'같은 시각','2026-12-01','21:00','21:00')",
+      [userId],
+    ),
+    { code: "23514" },
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.events(owner_id,title,event_date,start_time,status) values ($1,'상태','2026-12-01','21:00','cancelled')",
+      [userId],
+    ),
+    { code: "23514" },
+  );
+  await assert.rejects(
+    db.query("insert into public.events(owner_id,title,event_date,start_time) values ($1,' ','2026-12-01','21:00')", [userId]),
+    { code: "23514" },
+  );
+  const sessionId = await createSession();
+  await assert.rejects(
+    db.query("update public.sessions set status='ended' where id=$1", [sessionId]),
+    { code: "23514" },
+  );
+  await db.query("update public.sessions set status='ended',ended_at=now() where id=$1", [sessionId]);
+  await assert.rejects(
+    db.query("insert into public.records(owner_id,body) values ($1,'대상 없음')", [userId]),
+    { code: "23514" },
+  );
+  await assert.rejects(
+    db.query(
+      "insert into public.records(owner_id,session_id,body,visibility) values ($1,$2,'보호','protected')",
+      [userId, sessionId],
+    ),
+    { code: "23514" },
+  );
+  await db.query(
+    "insert into public.records(owner_id,session_id,body,visibility,password_hash) values ($1,$2,'보호','protected','hash')",
+    [userId, sessionId],
+  );
+  await assert.rejects(
+    db.query("update public.profiles set play_role='dm' where id=$1", [userId]),
+    { code: "23514" },
+  );
+});
+
+test("세션을 삭제하면 일정은 남고 기록은 함께 삭제된다", async () => {
+  const sessionId = await createSession();
+  const eventId = await createEvent(userId, sessionId);
+  await db.query("insert into public.polls(owner_id,session_id,title) values ($1,$2,'조율')", [userId, sessionId]);
+  await db.query(
+    "insert into public.records(owner_id,session_id,event_id,body) values ($1,$2,$3,'기록')",
+    [userId, sessionId, eventId],
+  );
+  await db.query("delete from public.sessions where id=$1", [sessionId]);
+  assert.equal(
+    (await one<{ session_id: number | null }>("select session_id from public.events where id=$1", [eventId])).session_id,
+    null,
+  );
+  assert.equal(
+    (await one<{ session_id: number | null }>("select session_id from public.polls")).session_id,
+    null,
+  );
+  assert.equal(await count("records"), 0);
+});
+
+test("일정에만 달린 기록이 있으면 일정 삭제를 막고, 세션 기록이면 연결만 끊는다", async () => {
+  const lonely = await createEvent();
+  await db.query("insert into public.records(owner_id,event_id,body) values ($1,$2,'일정 기록')", [userId, lonely]);
+  await assert.rejects(
+    db.query("delete from public.events where id=$1", [lonely]),
+    /EVENT_HAS_RECORDS/,
+  );
+  const sessionId = await createSession();
+  const linked = await createEvent(userId, sessionId);
+  await db.query(
+    "insert into public.records(owner_id,session_id,event_id,body) values ($1,$2,$3,'세션 기록')",
+    [userId, sessionId, linked],
+  );
+  await db.query("delete from public.events where id=$1", [linked]);
+  assert.equal(
+    (await one<{ event_id: number | null }>("select event_id from public.records where session_id=$1", [sessionId])).event_id,
+    null,
+  );
+});
+
+test("계정을 삭제하면 일정에만 달린 기록이 있어도 모든 데이터가 함께 삭제된다", async () => {
+  const eventId = await createEvent();
+  await db.query("insert into public.records(owner_id,event_id,body) values ($1,$2,'기록')", [userId, eventId]);
+  await createSession();
+  await createPoll();
+  await db.query("delete from auth.users where id=$1", [userId]);
+  for (const table of tables.filter((t) => t !== "profiles"))
+    assert.equal(await count(table), 0, table);
+  assert.equal(await count("profiles"), 1);
 });
