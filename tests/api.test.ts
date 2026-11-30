@@ -2,14 +2,10 @@ jest.mock("../src/config/supabase", () => ({
   ...jest.requireActual("../src/config/supabase"),
   getSupabase: jest.fn(),
 }));
-jest.mock("../src/services/restaurants.service");
-jest.mock("../src/services/submissions.service");
 jest.mock("../src/services/users.service");
 import request from "supertest";
 import createApp from "../src/app";
 import { getSupabase } from "../src/config/supabase";
-import * as restaurants from "../src/services/restaurants.service";
-import * as submissions from "../src/services/submissions.service";
 import * as users from "../src/services/users.service";
 import type { ProfileRow } from "../src/types/database.types";
 
@@ -21,6 +17,11 @@ const profile: ProfileRow = {
   provider: "email",
   user_type: "user",
   is_active: true,
+  main_rule: "",
+  play_role: "both",
+  platforms: [],
+  bio: "",
+  is_public: false,
   created_at: "2026-01-01",
   updated_at: "2026-01-01",
 };
@@ -51,14 +52,6 @@ beforeEach(() => {
 const adminRoutes: [string, string][] = [
   ["get", "/api/users/all"],
   ["put", `/api/users/${profile.id}/type`],
-  ["post", "/api/restaurants"],
-  ["put", "/api/restaurants/1"],
-  ["delete", "/api/restaurants/1"],
-  ["get", "/api/submissions"],
-  ["get", "/api/submissions/1"],
-  ["put", "/api/submissions/1"],
-  ["post", "/api/submissions/1/approve"],
-  ["delete", "/api/submissions/1"],
 ];
 test.each(adminRoutes)("비로그인 %s %s 요청은 401", async (method, url) => {
   const result = await request(app)[method as "get"](url);
@@ -85,11 +78,7 @@ test.each(adminRoutes)(
     expect([200, 201, 204]).toContain(result.status);
   },
 );
-test("공개 맛집 조회와 health는 인증을 요구하지 않는다", async () => {
-  jest.mocked(restaurants.getAllRestaurants).mockResolvedValue([]);
-  expect((await request(app).get("/api/restaurants")).body).toEqual({
-    data: [],
-  });
+test("health는 인증을 요구하지 않는다", async () => {
   expect((await request(app).get("/health")).body).toEqual({ status: "ok" });
   expect(client.auth.getUser).not.toHaveBeenCalled();
 });
@@ -163,15 +152,7 @@ test("프로필 응답에는 UUID와 camelCase 역할이 있다", async () => {
   expect(response.body.data.user).not.toHaveProperty("password");
   expect(client.auth.getUser).toHaveBeenCalledWith("token");
 });
-test("제보·프로필 수정은 검증한 사용자로 서비스를 호출한다", async () => {
-  await request(app)
-    .post("/api/submissions")
-    .set("Authorization", "Bearer token")
-    .send({ submitterId: "forged" });
-  expect(submissions.createSubmission).toHaveBeenCalledWith(
-    { submitterId: "forged" },
-    expect.objectContaining({ id: profile.id }),
-  );
+test("프로필 수정은 검증한 사용자로 서비스를 호출한다", async () => {
   await request(app)
     .put("/api/users/profile")
     .set("Authorization", "Bearer token")
@@ -194,7 +175,7 @@ test("CORS는 허용한 클라이언트의 Authorization 사전 요청을 허용
 });
 test("로그인은 Auth에 맡기고 등록되지 않은 작업은 404로 응답한다", async () => {
   expect((await request(app).post("/api/auth/login")).status).toBe(404);
-  expect((await request(app).post("/api/restaurants/unregistered-action")).status).toBe(
-    404,
-  );
+  // 맛집·제보 API는 제거되었습니다.
+  expect((await request(app).get("/api/restaurants")).status).toBe(404);
+  expect((await request(app).post("/api/submissions")).status).toBe(404);
 });

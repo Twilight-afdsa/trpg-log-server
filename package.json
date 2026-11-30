@@ -17,7 +17,6 @@
     "test:sql": "node --import tsx --test tests/schema.postgres.ts",
     "db:check": "tsx scripts/check-db.ts",
     "change-user-type": "tsx scripts/change-user-type.ts",
-    "test:live": "tsx scripts/verify-live.ts",
     "auth:check": "tsx scripts/check-auth.ts",
     "auth:setup-naver": "tsx scripts/setup-naver-oidc.ts"
   },

@@ -2,9 +2,7 @@ jest.mock("../src/config/supabase", () => ({
   ...jest.requireActual("../src/config/supabase"),
   getSupabase: jest.fn(),
 }));
-import { getSupabase } from "../src/config/supabase";
-import * as restaurants from "../src/services/restaurants.service";
-import * as submissions from "../src/services/submissions.service";
+import { getSupabase, throwDatabaseError } from "../src/config/supabase";
 import * as users from "../src/services/users.service";
 import type { AppUser } from "../src/types/auth.types";
 
@@ -18,18 +16,6 @@ const query = {
   maybeSingle: jest.fn(),
 };
 const client = { from: jest.fn(() => query), rpc: jest.fn() };
-const row = {
-  id: 4,
-  name: "식당",
-  category: "한식",
-  location: "캠퍼스",
-  price_range: "정보 없음",
-  rating: 0,
-  description: "",
-  recommended_menu: [],
-  likes: 0,
-  image: "",
-};
 const actor: AppUser = {
   id: "11111111-1111-4111-8111-111111111111",
   email: "real@example.test",
@@ -46,55 +32,6 @@ beforeEach(() => {
   jest
     .mocked(getSupabase)
     .mockReturnValue(client as unknown as ReturnType<typeof getSupabase>);
-  query.single.mockResolvedValue({ data: row, error: null });
-  query.maybeSingle.mockResolvedValue({ data: row, error: null });
-});
-test("맛집 생성은 DB identity를 사용하고 관리 필드·ID를 입력에서 복사하지 않는다", async () => {
-  const result = await restaurants.createRestaurant({
-    id: 99,
-    likes: 200,
-    source_submission_id: 8,
-    name: "식당",
-    category: "한식",
-    location: "캠퍼스",
-    recommendedMenu: "김밥, 라면",
-  });
-  expect(query.insert).toHaveBeenCalledWith({
-    name: "식당",
-    category: "한식",
-    location: "캠퍼스",
-    recommended_menu: ["김밥", "라면"],
-  });
-  expect(result).toMatchObject({ id: 4, priceRange: "정보 없음" });
-});
-test("부분 수정은 생략한 메뉴·설명·평점을 지우지 않는다", async () => {
-  await restaurants.updateRestaurant("4", { name: "새 이름" });
-  expect(query.update).toHaveBeenCalledWith({ name: "새 이름" });
-});
-test("제보자·상태는 요청 본문 대신 검증한 계정과 서버 기본값을 사용한다", async () => {
-  query.single.mockResolvedValue({
-    data: { ...row, restaurant_name: "식당", status: "pending" },
-    error: null,
-  });
-  await submissions.createSubmission(
-    {
-      restaurantName: "식당",
-      category: "한식",
-      location: "캠퍼스",
-      submitterId: "forged",
-      submitterEmail: "forged@example.test",
-      status: "approved",
-    },
-    actor,
-  );
-  expect(query.insert).toHaveBeenCalledWith(
-    expect.objectContaining({
-      submitter_id: actor.id,
-      submitter_email: actor.email,
-      submitter_name: actor.name,
-      status: "pending",
-    }),
-  );
 });
 test("프로필 수정으로 역할·활성 상태를 변경할 수 없다", async () => {
   query.single.mockResolvedValue({
@@ -109,35 +46,7 @@ test("프로필 수정으로 역할·활성 상태를 변경할 수 없다", asy
   });
   expect(query.update).toHaveBeenCalledWith({ name: "변경" });
 });
-test("상태 수정으로 승인을 우회할 수 없다", async () => {
-  await expect(
-    submissions.rejectSubmission("1", { status: "approved" }, actor),
-  ).rejects.toMatchObject({ statusCode: 400 });
-  expect(query.update).not.toHaveBeenCalled();
-});
-test("승인은 검증한 검토자 ID로 RPC 한 번을 호출한다", async () => {
-  client.rpc.mockResolvedValue({ data: [row], error: null });
-  await submissions.approveSubmission("1", actor);
-  expect(client.rpc).toHaveBeenCalledWith("approve_foodmap_submission", {
-    p_submission_id: 1,
-    p_reviewer_id: actor.id,
-  });
-});
-test.each([
-  undefined,
-  {},
-  { name: " ", category: "한식", location: "캠퍼스" },
-  { name: "식당", category: "한식", location: "캠퍼스", rating: 6 },
-])("잘못된 맛집 입력을 거절한다: %p", async (input) => {
-  await expect(restaurants.createRestaurant(input)).rejects.toMatchObject({
-    statusCode: 400,
-  });
-});
-test("존재하지 않는 수정은 404, 마지막 관리자 변경은 409를 반환한다", async () => {
-  query.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
-  await expect(
-    restaurants.updateRestaurant("99", { name: "새 이름" }),
-  ).rejects.toMatchObject({ statusCode: 404 });
+test("마지막 관리자 변경은 409를 반환한다", async () => {
   client.rpc.mockResolvedValueOnce({
     data: null,
     error: { message: "LAST_ADMIN", code: "P0001" },
@@ -145,11 +54,28 @@ test("존재하지 않는 수정은 404, 마지막 관리자 변경은 409를 �
   await expect(
     users.changeUserType(actor.id, { userType: "user" }),
   ).rejects.toMatchObject({ statusCode: 409 });
-  client.rpc.mockResolvedValueOnce({
-    data: null,
-    error: { message: "REVIEWER_NOT_ADMIN", code: "42501" },
-  });
-  await expect(submissions.approveSubmission("1", actor)).rejects.toMatchObject(
-    { statusCode: 403 },
+});
+// schema.sql의 함수·트리거 오류와 PostgreSQL 오류 번호를 HTTP 상태로 바꿉니다.
+test.each([
+  ["SESSION_NOT_FOUND", "P0001", 404],
+  ["CATEGORY_NOT_FOUND", "P0001", 404],
+  ["POLL_NOT_FOUND", "P0001", 404],
+  ["USER_NOT_FOUND", "P0001", 404],
+  ["NOT_OWNER", "42501", 403],
+  ["OWNER_NOT_ACTIVE", "42501", 403],
+  ["POLL_NOT_OPEN", "P0001", 409],
+  ["EVENT_HAS_RECORDS", "P0001", 409],
+  ["LAST_ADMIN", "P0001", 409],
+  ["INACTIVE_USER", "P0001", 409],
+  ["INVALID_ITEMS", "23514", 400],
+  ["duplicate key value", "23505", 409],
+  ['invalid input syntax for type date: "2026-13"', "22007", 400],
+  ["date/time field value out of range", "22008", 400],
+  ["connection refused", undefined, 503],
+])("DB 오류 %s(%s)는 %i로 응답한다", (message, code, status) => {
+  const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+  expect(() => throwDatabaseError({ message, code })).toThrow(
+    expect.objectContaining({ statusCode: status }),
   );
+  spy.mockRestore();
 });
