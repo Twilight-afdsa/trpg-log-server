@@ -9,20 +9,11 @@ import {
   optionalId,
   textField,
 } from "../utils/input";
+import { searchFilter } from "../utils/search";
+import { listSessionEvents } from "./events.service";
 import { requireOwned, requireOwnedRefs } from "./ownership.service";
 
 const statuses = ["active", "ended"] as const;
-
-/**
- * 검색어를 PostgREST의 or 필터에 안전하게 넣습니다.
- * LIKE 와일드카드(%, _, \)는 글자 그대로 찾도록 이스케이프하고, 값 전체를 큰따옴표로 감싸
- * 쉼표·괄호가 필터 문법으로 해석되지 않게 합니다. PostgREST가 와일드카드로 바꾸는 *는 제거합니다.
- */
-export function searchFilter(columns: string[], q: string) {
-  const like = `%${q.replace(/\*/g, "").replace(/[\\%_]/g, "\\$&")}%`;
-  const quoted = `"${like.replace(/["\\]/g, "\\$&")}"`;
-  return columns.map((column) => `${column}.ilike.${quoted}`).join(",");
-}
 
 // owner_id는 항상 인증 사용자(ownerId)에서 가져옵니다. 요청 본문의 ownerId·owner_id는 읽지 않습니다.
 export async function listSessions(ownerId: string, query: Record<string, unknown>) {
@@ -36,8 +27,13 @@ export async function listSessions(ownerId: string, query: Record<string, unknow
   return (data ?? []).map(sessionResponse);
 }
 
+// 상세 응답에는 이 세션에 연결된 내 일정 목록(날짜·시작 시각 순)을 함께 넣습니다.
 export async function getSession(ownerId: string, id: string) {
-  return sessionResponse(await requireOwned("sessions", numericId(id), ownerId));
+  const session = await requireOwned("sessions", numericId(id), ownerId);
+  return {
+    ...sessionResponse(session),
+    events: await listSessionEvents(ownerId, session.id),
+  };
 }
 
 export async function createSession(ownerId: string, body: unknown) {

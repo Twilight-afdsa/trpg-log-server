@@ -5,12 +5,14 @@ jest.mock("../src/config/supabase", () => ({
 jest.mock("../src/services/users.service");
 jest.mock("../src/services/categories.service");
 jest.mock("../src/services/sessions.service");
+jest.mock("../src/services/events.service");
 import request from "supertest";
 import createApp from "../src/app";
 import { getSupabase } from "../src/config/supabase";
 import * as users from "../src/services/users.service";
 import * as categories from "../src/services/categories.service";
 import * as sessions from "../src/services/sessions.service";
+import * as events from "../src/services/events.service";
 import HttpError from "../src/utils/httpError";
 import type { ProfileRow } from "../src/types/database.types";
 
@@ -201,6 +203,11 @@ const ownerRoutes: [string, string][] = [
   ["patch", "/api/sessions/1"],
   ["delete", "/api/sessions/1"],
   ["post", "/api/sessions/1/end"],
+  ["get", "/api/events?from=2026-12-01&to=2026-12-31"],
+  ["post", "/api/events"],
+  ["patch", "/api/events/1"],
+  ["patch", "/api/events/1/status"],
+  ["delete", "/api/events/1"],
 ];
 test.each(ownerRoutes)("비로그인 %s %s 요청은 401이고 DB를 호출하지 않는다", async (method, url) => {
   const result = await request(app)[method as "get"](url);
@@ -256,4 +263,41 @@ test("서비스 오류는 오류 미들웨어가 상태 코드와 메시지로 �
   const result = await request(app).get("/api/sessions/9").set("Authorization", "Bearer token");
   expect(result.status).toBe(404);
   expect(result.body).toMatchObject({ success: false, error: { message: "세션을 찾을 수 없습니다." } });
+});
+
+test("일정 API는 인증 사용자 ID로 서비스를 호출하고 상태 변경·삭제 경로를 구분한다", async () => {
+  const event = { id: 1, status: "done" } as Awaited<ReturnType<typeof events.changeEventStatus>>;
+  jest.mocked(events.changeEventStatus).mockResolvedValue(event);
+  const changed = await request(app)
+    .patch("/api/events/1/status")
+    .set("Authorization", "Bearer token")
+    .send({ status: "done" });
+  expect(changed.body).toEqual({ success: true, data: event });
+  expect(events.changeEventStatus).toHaveBeenCalledWith(profile.id, "1", { status: "done" });
+  expect(events.updateEvent).not.toHaveBeenCalled();
+
+  jest.mocked(events.listEvents).mockResolvedValue([]);
+  await request(app)
+    .get("/api/events?from=2026-12-01&to=2026-12-31&category=2")
+    .set("Authorization", "Bearer token");
+  expect(events.listEvents).toHaveBeenCalledWith(profile.id, {
+    from: "2026-12-01",
+    to: "2026-12-31",
+    category: "2",
+  });
+
+  const created = await request(app).post("/api/events").set("Authorization", "Bearer token").send({});
+  expect(created.status).toBe(201);
+  const removed = await request(app).delete("/api/events/1").set("Authorization", "Bearer token");
+  expect(removed.status).toBe(204);
+  expect(events.deleteEvent).toHaveBeenCalledWith(profile.id, "1");
+});
+
+test("일정 삭제가 기록 때문에 막히면 409와 안내 메시지로 응답한다", async () => {
+  jest
+    .mocked(events.deleteEvent)
+    .mockRejectedValue(new HttpError(409, "이 일정에만 연결된 기록이 있어 삭제할 수 없습니다."));
+  const result = await request(app).delete("/api/events/1").set("Authorization", "Bearer token");
+  expect(result.status).toBe(409);
+  expect(result.body.error.message).toBe("이 일정에만 연결된 기록이 있어 삭제할 수 없습니다.");
 });

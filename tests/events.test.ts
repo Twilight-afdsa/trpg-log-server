@@ -1,0 +1,188 @@
+jest.mock("../src/config/supabase", () => ({
+  ...jest.requireActual("../src/config/supabase"),
+  getSupabase: jest.fn(),
+}));
+import { getSupabase } from "../src/config/supabase";
+import * as events from "../src/services/events.service";
+import * as sessions from "../src/services/sessions.service";
+import { createSupabaseMock, ok } from "./helpers/supabase-mock";
+
+const ownerId = "11111111-1111-4111-8111-111111111111";
+const mock = createSupabaseMock();
+const { opsOf, namesOf } = mock;
+const eventRow = (patch: Record<string, unknown> = {}) => ({
+  id: 5,
+  owner_id: ownerId,
+  session_id: null,
+  category_id: null,
+  poll_id: null,
+  title: "1회차",
+  event_date: "2026-12-05",
+  start_time: "21:00:00",
+  end_time: "02:00:00",
+  status: "planned",
+  series_id: null,
+  created_at: "",
+  updated_at: "",
+  ...patch,
+});
+beforeEach(() => {
+  mock.reset();
+  jest
+    .mocked(getSupabase)
+    .mockReturnValue(mock.client as unknown as ReturnType<typeof getSupabase>);
+});
+
+test("일정 등록은 본문의 owner_id를 무시하고 인증 사용자로 저장하며 상태 기본값은 planned다", async () => {
+  mock.state.results = [ok(eventRow())];
+  const result = await events.createEvent(ownerId, {
+    title: "1회차",
+    eventDate: "2026-12-05",
+    startTime: "21:00",
+    endTime: "02:00",
+    ownerId: "forged",
+    owner_id: "forged",
+  });
+  expect(opsOf(0, "insert")[0][0]).toEqual({
+    owner_id: ownerId,
+    title: "1회차",
+    event_date: "2026-12-05",
+    start_time: "21:00",
+    end_time: "02:00",
+    session_id: null,
+    category_id: null,
+    status: "planned",
+  });
+  // 종료(02:00)가 시작(21:00)보다 이른 '자정을 넘기는 일정'은 그대로 통과합니다.
+  expect(result).toMatchObject({ startTime: "21:00", endTime: "02:00", status: "planned" });
+  expect(result).not.toHaveProperty("ownerId");
+});
+
+test("일정 등록 시 연결할 세션·카테고리가 본인 것인지 먼저 확인한다", async () => {
+  mock.state.results = [ok({ id: 1 }), ok({ id: 2 }), ok(eventRow({ session_id: 1, category_id: 2 }))];
+  await events.createEvent(ownerId, {
+    title: "1회차",
+    eventDate: "2026-12-05",
+    startTime: "21:00",
+    sessionId: 1,
+    categoryId: 2,
+  });
+  expect(mock.state.calls.map((c) => c.table)).toEqual(["sessions", "categories", "events"]);
+  expect(opsOf(0, "eq")).toEqual([["id", 1], ["owner_id", ownerId]]);
+  expect(opsOf(1, "eq")).toEqual([["id", 2], ["owner_id", ownerId]]);
+});
+
+test("남의 세션을 연결한 일정 등록은 404이고 insert하지 않는다", async () => {
+  mock.state.results = [ok(null)];
+  await expect(
+    events.createEvent(ownerId, { title: "t", eventDate: "2026-12-05", startTime: "21:00", sessionId: 9 }),
+  ).rejects.toMatchObject({ statusCode: 404, message: "세션을 찾을 수 없습니다." });
+  expect(mock.state.calls).toHaveLength(1);
+});
+
+test.each([
+  ["수정", () => events.updateEvent(ownerId, "5", { title: "새 제목" })],
+  ["상태 변경", () => events.changeEventStatus(ownerId, "5", { status: "done" })],
+  ["삭제", () => events.deleteEvent(ownerId, "5")],
+])("남의 일정(%s)은 404이고 변경 쿼리를 보내지 않는다", async (_name, run) => {
+  mock.state.results = [ok(null)];
+  await expect(run()).rejects.toMatchObject({ statusCode: 404, message: "일정을 찾을 수 없습니다." });
+  expect(mock.state.calls).toHaveLength(1);
+  expect(opsOf(0, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
+});
+
+test("일정 수정은 이 일정 하나만, owner_id 조건과 함께 바꾼다", async () => {
+  mock.state.results = [ok(eventRow()), ok(eventRow({ title: "새 제목", category_id: null }))];
+  await events.updateEvent(ownerId, "5", { title: "새 제목", categoryId: null, owner_id: "forged", status: "done" });
+  expect(opsOf(1, "update")[0][0]).toEqual({ title: "새 제목", category_id: null });
+  expect(opsOf(1, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
+});
+
+test("상태 변경은 status만 바꾼다", async () => {
+  mock.state.results = [ok(eventRow()), ok(eventRow({ status: "in_progress" }))];
+  const result = await events.changeEventStatus(ownerId, "5", { status: "in_progress", title: "무시" });
+  expect(opsOf(1, "update")[0][0]).toEqual({ status: "in_progress" });
+  expect(result.status).toBe("in_progress");
+});
+
+test("일정에만 달린 기록이 있어 DB가 삭제를 막으면(EVENT_HAS_RECORDS) 409로 응답한다", async () => {
+  mock.state.results = [
+    ok(eventRow()),
+    { data: null, error: { code: "P0001", message: "EVENT_HAS_RECORDS" } },
+  ];
+  await expect(events.deleteEvent(ownerId, "5")).rejects.toMatchObject({
+    statusCode: 409,
+    message: "이 일정에만 연결된 기록이 있어 삭제할 수 없습니다.",
+  });
+  expect(namesOf(1)).toContain("delete");
+});
+
+test("일정 목록은 내 일정·기간·필터 조건을 걸고 날짜·시작 시각 순으로 정렬한다", async () => {
+  mock.state.results = [ok([eventRow()])];
+  const list = await events.listEvents(ownerId, {
+    from: "2026-12-01",
+    to: "2027-02-28",
+    status: "planned",
+    category: "2",
+    session: "1",
+    q: "1회",
+  });
+  expect(list).toHaveLength(1);
+  expect(opsOf(0, "eq")).toEqual([
+    ["owner_id", ownerId],
+    ["status", "planned"],
+    ["category_id", 2],
+    ["session_id", 1],
+  ]);
+  expect(opsOf(0, "gte")).toEqual([["event_date", "2026-12-01"]]);
+  expect(opsOf(0, "lte")).toEqual([["event_date", "2027-02-28"]]);
+  expect(opsOf(0, "or")[0][0]).toBe('title.ilike."%1회%"');
+  expect(opsOf(0, "order").map(([column]) => column)).toEqual(["event_date", "start_time"]);
+});
+
+test.each([
+  ["목록: from 없음", () => events.listEvents(ownerId, { to: "2026-12-31" })],
+  ["목록: 없는 날짜", () => events.listEvents(ownerId, { from: "2026-02-30", to: "2026-03-01" })],
+  ["목록: to가 from보다 이전", () => events.listEvents(ownerId, { from: "2026-12-10", to: "2026-12-01" })],
+  ["목록: 92일 초과", () => events.listEvents(ownerId, { from: "2026-12-01", to: "2027-03-04" })],
+  ["목록: 잘못된 상태", () => events.listEvents(ownerId, { from: "2026-12-01", to: "2026-12-31", status: "cancelled" })],
+  ["목록: 잘못된 카테고리", () => events.listEvents(ownerId, { from: "2026-12-01", to: "2026-12-31", category: "abc" })],
+  ["등록: 제목 없음", () => events.createEvent(ownerId, { eventDate: "2026-12-05", startTime: "21:00" })],
+  ["등록: 날짜 없음", () => events.createEvent(ownerId, { title: "t", startTime: "21:00" })],
+  ["등록: 시작 시각 형식", () => events.createEvent(ownerId, { title: "t", eventDate: "2026-12-05", startTime: "9시" })],
+  ["등록: 시작=종료", () => events.createEvent(ownerId, { title: "t", eventDate: "2026-12-05", startTime: "21:00", endTime: "21:00" })],
+  ["등록: 잘못된 상태", () => events.createEvent(ownerId, { title: "t", eventDate: "2026-12-05", startTime: "21:00", status: "cancelled" })],
+  ["수정: 수정할 값 없음", () => events.updateEvent(ownerId, "5", { status: "done" })],
+  ["수정: 시작=종료", () => events.updateEvent(ownerId, "5", { startTime: "20:00", endTime: "20:00" })],
+  ["상태: 값 없음", () => events.changeEventStatus(ownerId, "5", {})],
+  ["상태: 잘못된 값", () => events.changeEventStatus(ownerId, "5", { status: "cancelled" })],
+  ["잘못된 ID", () => events.deleteEvent(ownerId, "abc")],
+])("입력 오류(%s)는 DB 호출 없이 400이다", async (_name, run) => {
+  await expect(run()).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
+});
+
+test("92일까지는 조회할 수 있다", async () => {
+  mock.state.results = [ok([])];
+  await expect(events.listEvents(ownerId, { from: "2026-12-01", to: "2027-03-03" })).resolves.toEqual([]);
+});
+
+test("시작·종료 중 하나만 바꿔 기존 값과 같아지면 400이고 update하지 않는다", async () => {
+  mock.state.results = [ok(eventRow({ start_time: "21:00:00", end_time: "23:00:00" }))];
+  await expect(events.updateEvent(ownerId, "5", { endTime: "21:00" })).rejects.toMatchObject({
+    statusCode: 400,
+  });
+  expect(mock.state.calls).toHaveLength(1);
+});
+
+test("세션 상세는 그 세션에 연결된 내 일정 목록을 함께 돌려준다", async () => {
+  const session = {
+    id: 3, owner_id: ownerId, title: "캠페인", rule_name: "", scenario_title: "", category_id: null,
+    status: "active", ended_at: null, share_token: "t", created_at: "", updated_at: "",
+  };
+  mock.state.results = [ok(session), ok([eventRow({ session_id: 3 })])];
+  const result = await sessions.getSession(ownerId, "3");
+  expect(result.events).toEqual([expect.objectContaining({ id: 5, sessionId: 3, startTime: "21:00" })]);
+  expect(mock.state.calls[1].table).toBe("events");
+  expect(opsOf(1, "eq")).toEqual([["owner_id", ownerId], ["session_id", 3]]);
+});

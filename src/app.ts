@@ -3,6 +3,7 @@ import cors from "cors";
 import usersRouter from "./routes/users.routes";
 import categoriesRouter from "./routes/categories.routes";
 import sessionsRouter from "./routes/sessions.routes";
+import eventsRouter from "./routes/events.routes";
 import createAuthRouter from "./routes/auth.routes";
 import notFound from "./middleware/notFound.middleware";
 import errorHandler from "./middleware/error.middleware";
@@ -30,6 +31,7 @@ export default function createApp(): Express {
   app.use("/api/users", usersRouter);
   app.use("/api/categories", categoriesRouter);
   app.use("/api/sessions", sessionsRouter);
+  app.use("/api/events", eventsRouter);
   app.use(notFound);
   app.use(errorHandler);
   return app;
