@@ -6,6 +6,7 @@ jest.mock("../src/services/users.service");
 jest.mock("../src/services/categories.service");
 jest.mock("../src/services/sessions.service");
 jest.mock("../src/services/events.service");
+jest.mock("../src/services/polls.service");
 import request from "supertest";
 import createApp from "../src/app";
 import { getSupabase } from "../src/config/supabase";
@@ -13,6 +14,7 @@ import * as users from "../src/services/users.service";
 import * as categories from "../src/services/categories.service";
 import * as sessions from "../src/services/sessions.service";
 import * as events from "../src/services/events.service";
+import * as polls from "../src/services/polls.service";
 import HttpError from "../src/utils/httpError";
 import type { ProfileRow } from "../src/types/database.types";
 
@@ -211,6 +213,12 @@ const ownerRoutes: [string, string][] = [
   ["patch", "/api/events/1"],
   ["patch", "/api/events/1/status"],
   ["delete", "/api/events/1"],
+  ["get", "/api/polls"],
+  ["get", "/api/polls/1"],
+  ["post", "/api/polls"],
+  ["patch", "/api/polls/1"],
+  ["delete", "/api/polls/1"],
+  ["post", "/api/polls/1/confirm"],
 ];
 test.each(ownerRoutes)("비로그인 %s %s 요청은 401이고 DB를 호출하지 않는다", async (method, url) => {
   const result = await request(app)[method as "get"](url);
@@ -313,4 +321,29 @@ test("scope 쿼리와 일괄·반복 등록 경로를 서비스로 전달한다"
   expect((await request(app).post("/api/events/recurring").set("Authorization", "Bearer token").send({})).status).toBe(201);
   expect(events.createRecurringEvents).toHaveBeenCalledWith(profile.id, {});
   expect(events.createEvent).not.toHaveBeenCalled();
+});
+
+test("일정 수정 응답은 scope와 관계없이 { success, data: 배열 }이다", async () => {
+  const updated = [{ id: 1, title: "t" }] as Awaited<ReturnType<typeof events.updateEvent>>;
+  jest.mocked(events.updateEvent).mockResolvedValue(updated);
+  for (const url of ["/api/events/1", "/api/events/1?scope=one", "/api/events/1?scope=all"]) {
+    const result = await request(app).patch(url).set("Authorization", "Bearer token").send({ title: "t" });
+    expect(result.body).toEqual({ success: true, data: updated });
+    expect(Array.isArray(result.body.data)).toBe(true);
+  }
+});
+
+test("조율 API는 인증 사용자 ID로 서비스를 호출하고 확정은 201·일정 배열로 응답한다", async () => {
+  const created = [{ id: 1 }] as Awaited<ReturnType<typeof polls.confirmPoll>>;
+  jest.mocked(polls.confirmPoll).mockResolvedValue(created);
+  const result = await request(app)
+    .post("/api/polls/7/confirm")
+    .set("Authorization", "Bearer token")
+    .send({ items: [] });
+  expect(result.status).toBe(201);
+  expect(result.body).toEqual({ success: true, data: created });
+  expect(polls.confirmPoll).toHaveBeenCalledWith(profile.id, "7", { items: [] });
+  expect((await request(app).post("/api/polls").set("Authorization", "Bearer token").send({})).status).toBe(201);
+  expect(polls.createPoll).toHaveBeenCalledWith(profile.id, {});
+  expect((await request(app).delete("/api/polls/7").set("Authorization", "Bearer token")).status).toBe(204);
 });

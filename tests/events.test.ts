@@ -93,7 +93,8 @@ test.each([
 
 test("일정 수정은 이 일정 하나만, owner_id 조건과 함께 바꾼다", async () => {
   mock.state.results = [ok(eventRow()), ok(eventRow({ title: "새 제목", category_id: null }))];
-  await events.updateEvent(ownerId, "5", { title: "새 제목", categoryId: null, owner_id: "forged", status: "done" });
+  const result = await events.updateEvent(ownerId, "5", { title: "새 제목", categoryId: null, owner_id: "forged", status: "done" });
+  expect(result).toEqual([expect.objectContaining({ id: 5, title: "새 제목" })]);
   expect(opsOf(1, "update")[0][0]).toEqual({ title: "새 제목", category_id: null });
   expect(opsOf(1, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
 });
@@ -266,7 +267,8 @@ test("scope 기본값은 one이고 날짜도 바꿀 수 있다", async () => {
   mock.state.results = [ok(eventRow()), ok(eventRow({ event_date: "2026-12-07" }))];
   const result = await events.updateEvent(ownerId, "5", { eventDate: "2026-12-07" });
   expect(opsOf(1, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
-  expect(result).toMatchObject({ eventDate: "2026-12-07" });
+  // scope와 관계없이 응답은 배열입니다(one이면 1건).
+  expect(result).toEqual([expect.objectContaining({ id: 5, eventDate: "2026-12-07" })]);
 });
 
 test("묶음이 아닌 일정(series_id 없음)을 following으로 수정하면 400이고 update하지 않는다", async () => {

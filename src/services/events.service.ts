@@ -22,7 +22,7 @@ const dayNumber = (date: string) => Date.parse(`${date}T00:00:00Z`) / 86_400_000
 
 // 종료 시각이 시작 시각과 같으면 길이가 0인 일정이라 DB(CHECK)도 거절합니다. DB 호출 전에 400으로 막습니다.
 // 종료가 시작보다 이른 경우는 다음 날 종료(자정을 넘기는 일정)라서 막지 않습니다.
-function assertTimes(startTime: string, endTime: string | null) {
+export function assertTimes(startTime: string, endTime: string | null) {
   if (endTime !== null && endTime === startTime)
     throw new HttpError(400, "종료 시각은 시작 시각과 달라야 합니다.");
 }
@@ -99,6 +99,7 @@ export async function createEvent(ownerId: string, body: unknown) {
 
 // 수정 범위: one=이 일정만, following=같은 묶음(series_id) 중 이 날짜 이후(포함), all=묶음 전체.
 // 상태 변경은 changeEventStatus로 따로 다룹니다.
+// 응답은 scope와 관계없이 항상 바뀐 일정의 배열입니다(one이면 1건짜리 배열).
 const scopes = ["one", "following", "all"] as const;
 
 export async function updateEvent(ownerId: string, id: string, body: unknown, scopeValue?: unknown) {
@@ -137,7 +138,7 @@ export async function updateEvent(ownerId: string, id: string, body: unknown, sc
     .select("*")
     .single();
   if (error) throwDatabaseError(error);
-  return eventResponse(data!);
+  return [eventResponse(data!)];
 }
 
 // 묶음 수정: update 한 문장이라 일부만 바뀌는 일이 없습니다. 바뀐 일정 목록을 돌려줍니다.
