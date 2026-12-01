@@ -1,0 +1,134 @@
+import { getSupabase, throwDatabaseError } from "../config/supabase";
+import type { AppUser } from "../types/auth.types";
+import HttpError from "../utils/httpError";
+import { enumField, objectBody, optionalId, tokenField } from "../utils/input";
+import { loadPollParts } from "./polls.service";
+
+// 공유 링크(share_token)로 여는 조율입니다. 로그인하지 않은 사람도 씁니다.
+// 응답에는 owner_id·조율 id·세션 id·share_token·멤버의 회원 ID 같은 내부값을 넣지 않습니다.
+
+async function findPollByToken(tokenValue: unknown) {
+  const token = tokenField(tokenValue); // 형식이 틀리면 DB 조회 없이 404
+  const { data, error } = await getSupabase()
+    .from("polls")
+    .select("*")
+    .eq("share_token", token)
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data) throw new HttpError(404, "링크를 찾을 수 없습니다.");
+  return data;
+}
+
+async function findMember(pollId: number, memberId: number) {
+  const { data, error } = await getSupabase()
+    .from("poll_members")
+    .select("*")
+    .eq("id", memberId)
+    .eq("poll_id", pollId)
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data) throw new HttpError(404, "멤버를 찾을 수 없습니다.");
+  return data;
+}
+
+function requiredId(value: unknown, field: string) {
+  const id = optionalId(value, field);
+  if (id == null) throw new HttpError(400, `'${field}' is required`);
+  return id;
+}
+
+export async function getSharedPoll(token: unknown) {
+  const poll = await findPollByToken(token);
+  const parts = await loadPollParts(poll.id);
+  return {
+    title: poll.title,
+    status: poll.status,
+    ...parts,
+    allYesDates: parts.dates.filter((date) => date.allYes).map((date) => date.date),
+  };
+}
+
+const answers = ["yes", "no", "maybe"] as const;
+
+/**
+ * 비회원도 멤버 이름을 골라 날짜별 가능 여부를 저장합니다(A안: 같은 브라우저에서 본인 응답 수정용).
+ * 회원이 편입한 멤버는 그 회원이 로그인했을 때만 바꿀 수 있습니다.
+ */
+export async function respondToPoll(token: unknown, body: unknown, user?: AppUser) {
+  const input = objectBody(body);
+  const memberId = requiredId(input.memberId, "memberId");
+  if (!Array.isArray(input.answers) || input.answers.length < 1 || input.answers.length > 31)
+    throw new HttpError(400, "answers는 1~31개의 배열이어야 합니다.");
+  const items = input.answers.map((value, i) => {
+    const item = objectBody(value);
+    return {
+      pollDateId: requiredId(item.pollDateId, `answers[${i}].pollDateId`),
+      answer: enumField(item.answer, `answers[${i}].answer`, answers, true),
+    };
+  });
+  if (new Set(items.map((item) => item.pollDateId)).size !== items.length)
+    throw new HttpError(400, "같은 날짜에 대한 응답이 중복되었습니다.");
+
+  const poll = await findPollByToken(token);
+  if (poll.status !== "open")
+    throw new HttpError(409, "진행 중인 일정 조율에만 응답할 수 있습니다.");
+  const member = await findMember(poll.id, memberId);
+  if (member.user_id && member.user_id !== user?.id)
+    throw new HttpError(403, "회원이 연결한 멤버는 그 회원으로 로그인해야 응답할 수 있습니다.");
+  const { data: dates, error: dateError } = await getSupabase()
+    .from("poll_dates")
+    .select("id")
+    .eq("poll_id", poll.id)
+    .in("id", items.map((item) => item.pollDateId));
+  if (dateError) throwDatabaseError(dateError);
+  if ((dates ?? []).length !== items.length)
+    throw new HttpError(400, "이 일정 조율의 후보 날짜가 아닌 값이 있습니다.");
+
+  // upsert 한 문장: 같은 (멤버, 날짜) 응답이 있으면 바꾸고 없으면 추가합니다.
+  const { data, error } = await getSupabase()
+    .from("poll_responses")
+    .upsert(
+      items.map((item) => ({
+        poll_id: poll.id,
+        member_id: member.id,
+        poll_date_id: item.pollDateId,
+        answer: item.answer,
+      })),
+      { onConflict: "member_id,poll_date_id" },
+    )
+    .select("*");
+  if (error) throwDatabaseError(error);
+  return {
+    memberId: member.id,
+    answers: (data ?? []).map((row) => ({ pollDateId: row.poll_date_id, answer: row.answer })),
+  };
+}
+
+/** 로그인한 회원이 비어 있는 멤버에 자기 계정을 연결합니다(이미 내 멤버면 그대로 돌려줌). */
+export async function claimMember(token: unknown, body: unknown, user: AppUser) {
+  const memberId = requiredId(objectBody(body).memberId, "memberId");
+  const poll = await findPollByToken(token);
+  const member = await findMember(poll.id, memberId);
+  if (member.user_id === user.id) return { id: member.id, name: member.name, claimed: true };
+  if (member.user_id) throw new HttpError(409, "이미 다른 회원이 연결한 멤버입니다.");
+  const { data: mine, error: mineError } = await getSupabase()
+    .from("poll_members")
+    .select("id")
+    .eq("poll_id", poll.id)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (mineError) throwDatabaseError(mineError);
+  if (mine) throw new HttpError(409, "이 일정 조율의 다른 멤버에 이미 연결되어 있습니다.");
+  // user_id가 비어 있을 때만 바꿔서, 동시에 다른 사람이 먼저 연결한 경우를 막습니다.
+  const { data, error } = await getSupabase()
+    .from("poll_members")
+    .update({ user_id: user.id })
+    .eq("id", member.id)
+    .eq("poll_id", poll.id)
+    .is("user_id", null)
+    .select("*")
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data) throw new HttpError(409, "이미 다른 회원이 연결한 멤버입니다.");
+  return { id: data.id, name: data.name, claimed: true };
+}

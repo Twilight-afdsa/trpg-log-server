@@ -16,6 +16,7 @@ import * as sessions from "../src/services/sessions.service";
 import * as events from "../src/services/events.service";
 import * as polls from "../src/services/polls.service";
 import HttpError from "../src/utils/httpError";
+import { resetRateLimits } from "../src/middleware/rateLimit.middleware";
 import type { ProfileRow } from "../src/types/database.types";
 
 const profile: ProfileRow = {
@@ -46,6 +47,7 @@ const client = {
 const app = createApp();
 beforeEach(() => {
   jest.clearAllMocks();
+  resetRateLimits();
   jest
     .mocked(getSupabase)
     .mockReturnValue(client as unknown as ReturnType<typeof getSupabase>);
@@ -346,4 +348,46 @@ test("조율 API는 인증 사용자 ID로 서비스를 호출하고 확정은 2
   expect((await request(app).post("/api/polls").set("Authorization", "Bearer token").send({})).status).toBe(201);
   expect(polls.createPoll).toHaveBeenCalledWith(profile.id, {});
   expect((await request(app).delete("/api/polls/7").set("Authorization", "Bearer token")).status).toBe(204);
+});
+
+test("형식이 틀린 공유 token은 DB 호출 없이 404이고 no-store로 응답한다", async () => {
+  for (const [method, url] of [
+    ["get", "/api/shared/polls/not-a-token"],
+    ["put", "/api/shared/polls/not-a-token/responses"],
+  ] as const) {
+    const result = await request(app)[method](url).send({ memberId: 1, answers: [{ pollDateId: 1, answer: "yes" }] });
+    expect(result.status).toBe(404);
+    expect(result.headers["cache-control"]).toBe("no-store");
+  }
+  expect(getSupabase).not.toHaveBeenCalled();
+});
+
+test("공유 조회는 IP당 분당 60번, 응답 저장은 20번을 넘으면 429다", async () => {
+  for (let i = 0; i < 60; i++)
+    expect((await request(app).get("/api/shared/polls/x")).status).toBe(404);
+  const blocked = await request(app).get("/api/shared/polls/x");
+  expect(blocked.status).toBe(429);
+  expect(blocked.headers["retry-after"]).toBeDefined();
+
+  for (let i = 0; i < 20; i++)
+    expect((await request(app).put("/api/shared/polls/x/responses").send({})).status).toBe(400);
+  expect((await request(app).put("/api/shared/polls/x/responses").send({})).status).toBe(429);
+  expect(getSupabase).not.toHaveBeenCalled();
+});
+
+test("claim은 로그인 없이 401이고 DB·인증 서버를 호출하지 않는다", async () => {
+  const result = await request(app)
+    .post("/api/shared/polls/0e0c8a5b-1c1d-4e7f-9a0b-123456789abc/claim")
+    .send({ memberId: 1 });
+  expect(result.status).toBe(401);
+  expect(getSupabase).not.toHaveBeenCalled();
+});
+
+test("공유 응답 저장에 잘못된 토큰을 붙이면 비회원으로 넘어가지 않고 401이다", async () => {
+  client.auth.getUser.mockResolvedValueOnce({ data: { user: null }, error: { status: 401 } });
+  const result = await request(app)
+    .put("/api/shared/polls/0e0c8a5b-1c1d-4e7f-9a0b-123456789abc/responses")
+    .set("Authorization", "Bearer invalid")
+    .send({});
+  expect(result.status).toBe(401);
 });

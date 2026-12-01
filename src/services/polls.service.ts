@@ -30,25 +30,32 @@ export async function listPolls(ownerId: string) {
   return (data ?? []).map(pollResponse);
 }
 
-// 상세: 조율 + 후보 날짜(날짜별 응답 현황) + 멤버 + 응답 목록
-export async function getPoll(ownerId: string, id: string) {
-  const poll = await requireOwned("polls", numericId(id), ownerId);
+/**
+ * 후보 날짜(날짜별 응답 현황)·멤버·응답 목록을 읽습니다.
+ * 주최자 상세(getPoll)와 공유 링크 조회(shared.service)가 함께 씁니다. 호출 전에 조율 접근 권한을 확인합니다.
+ */
+export async function loadPollParts(pollId: number) {
   const db = getSupabase();
   const [dates, members, answers] = await Promise.all([
-    db.from("poll_dates").select("*").eq("poll_id", poll.id).order("poll_date", { ascending: true }),
-    db.from("poll_members").select("*").eq("poll_id", poll.id).order("id", { ascending: true }),
-    db.from("poll_responses").select("*").eq("poll_id", poll.id),
+    db.from("poll_dates").select("*").eq("poll_id", pollId).order("poll_date", { ascending: true }),
+    db.from("poll_members").select("*").eq("poll_id", pollId).order("id", { ascending: true }),
+    db.from("poll_responses").select("*").eq("poll_id", pollId),
   ]);
   for (const result of [dates, members, answers])
     if (result.error) throwDatabaseError(result.error);
   const memberRows = members.data ?? [];
   const answerRows = answers.data ?? [];
   return {
-    ...pollResponse(poll),
     dates: (dates.data ?? []).map((date) => pollDateSummary(date, answerRows, memberRows.length)),
     members: memberRows.map(pollMemberResponse),
     responses: answerRows.map(pollAnswerResponse),
   };
+}
+
+// 상세: 조율 + 후보 날짜(날짜별 응답 현황) + 멤버 + 응답 목록
+export async function getPoll(ownerId: string, id: string) {
+  const poll = await requireOwned("polls", numericId(id), ownerId);
+  return { ...pollResponse(poll), ...(await loadPollParts(poll.id)) };
 }
 
 // 조율 만들기: 조율·날짜·멤버를 DB 함수 한 번(한 트랜잭션)으로 만듭니다.
