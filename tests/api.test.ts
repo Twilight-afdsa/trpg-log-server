@@ -3,10 +3,15 @@ jest.mock("../src/config/supabase", () => ({
   getSupabase: jest.fn(),
 }));
 jest.mock("../src/services/users.service");
+jest.mock("../src/services/categories.service");
+jest.mock("../src/services/sessions.service");
 import request from "supertest";
 import createApp from "../src/app";
 import { getSupabase } from "../src/config/supabase";
 import * as users from "../src/services/users.service";
+import * as categories from "../src/services/categories.service";
+import * as sessions from "../src/services/sessions.service";
+import HttpError from "../src/utils/httpError";
 import type { ProfileRow } from "../src/types/database.types";
 
 const profile: ProfileRow = {
@@ -183,4 +188,72 @@ test("로그인은 Auth에 맡기고 등록되지 않은 작업은 404로 응답
   // 맛집·제보 API는 제거되었습니다.
   expect((await request(app).get("/api/restaurants")).status).toBe(404);
   expect((await request(app).post("/api/submissions")).status).toBe(404);
+});
+
+const ownerRoutes: [string, string][] = [
+  ["get", "/api/categories"],
+  ["post", "/api/categories"],
+  ["patch", "/api/categories/1"],
+  ["delete", "/api/categories/1"],
+  ["get", "/api/sessions"],
+  ["get", "/api/sessions/1"],
+  ["post", "/api/sessions"],
+  ["patch", "/api/sessions/1"],
+  ["delete", "/api/sessions/1"],
+  ["post", "/api/sessions/1/end"],
+];
+test.each(ownerRoutes)("비로그인 %s %s 요청은 401이고 DB를 호출하지 않는다", async (method, url) => {
+  const result = await request(app)[method as "get"](url);
+  expect(result.status).toBe(401);
+  expect(getSupabase).not.toHaveBeenCalled();
+});
+
+test("카테고리·세션 API는 인증 사용자 ID로 서비스를 호출하고 { success, data }로 응답한다", async () => {
+  const category = { id: 1, name: "정기", color: "#ffaa00", createdAt: "" };
+  jest.mocked(categories.createCategory).mockResolvedValue(category);
+  const created = await request(app)
+    .post("/api/categories")
+    .set("Authorization", "Bearer token")
+    .send({ name: "정기", color: "#ffaa00", ownerId: "forged" });
+  expect(created.status).toBe(201);
+  expect(created.body).toEqual({ success: true, data: category });
+  expect(categories.createCategory).toHaveBeenCalledWith(profile.id, {
+    name: "정기",
+    color: "#ffaa00",
+    ownerId: "forged",
+  });
+
+  jest.mocked(sessions.listSessions).mockResolvedValue([]);
+  const listed = await request(app)
+    .get("/api/sessions?status=active&q=CoC")
+    .set("Authorization", "Bearer token");
+  expect(listed.body).toEqual({ success: true, data: [] });
+  expect(sessions.listSessions).toHaveBeenCalledWith(profile.id, { status: "active", q: "CoC" });
+
+  const ended = { id: 3, status: "ended" } as Awaited<ReturnType<typeof sessions.endSession>>;
+  jest.mocked(sessions.endSession).mockResolvedValue(ended);
+  const end = await request(app)
+    .post("/api/sessions/3/end")
+    .set("Authorization", "Bearer token");
+  expect(end.body).toEqual({ success: true, data: ended });
+  expect(sessions.endSession).toHaveBeenCalledWith(profile.id, "3");
+});
+
+test("삭제는 본문 없이 204로 응답한다", async () => {
+  for (const url of ["/api/categories/1", "/api/sessions/1"]) {
+    const result = await request(app).delete(url).set("Authorization", "Bearer token");
+    expect(result.status).toBe(204);
+    expect(result.text).toBe("");
+  }
+  expect(categories.deleteCategory).toHaveBeenCalledWith(profile.id, "1");
+  expect(sessions.deleteSession).toHaveBeenCalledWith(profile.id, "1");
+});
+
+test("서비스 오류는 오류 미들웨어가 상태 코드와 메시지로 응답한다", async () => {
+  jest
+    .mocked(sessions.getSession)
+    .mockRejectedValue(new HttpError(404, "세션을 찾을 수 없습니다."));
+  const result = await request(app).get("/api/sessions/9").set("Authorization", "Bearer token");
+  expect(result.status).toBe(404);
+  expect(result.body).toMatchObject({ success: false, error: { message: "세션을 찾을 수 없습니다." } });
 });
