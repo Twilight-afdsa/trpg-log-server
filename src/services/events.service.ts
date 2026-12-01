@@ -97,8 +97,13 @@ export async function createEvent(ownerId: string, body: unknown) {
   return eventResponse(data!);
 }
 
-// 이 일정 하나만 수정합니다. 반복·일괄 묶음(scope) 수정과 상태 변경은 따로 다룹니다.
-export async function updateEvent(ownerId: string, id: string, body: unknown) {
+// 수정 범위: one=이 일정만, following=같은 묶음(series_id) 중 이 날짜 이후(포함), all=묶음 전체.
+// 상태 변경은 changeEventStatus로 따로 다룹니다.
+const scopes = ["one", "following", "all"] as const;
+
+export async function updateEvent(ownerId: string, id: string, body: unknown, scopeValue?: unknown) {
+  const scope = enumField(scopeValue, "scope", scopes) ?? "one";
+  if (scope !== "one") return updateSeries(ownerId, id, body, scope);
   const input = objectBody(body);
   const update: Partial<EventInsert> = {};
   if (input.title !== undefined) update.title = textField(input.title, "title", true, 200);
@@ -133,6 +138,115 @@ export async function updateEvent(ownerId: string, id: string, body: unknown) {
     .single();
   if (error) throwDatabaseError(error);
   return eventResponse(data!);
+}
+
+// 묶음 수정: update 한 문장이라 일부만 바뀌는 일이 없습니다. 바뀐 일정 목록을 돌려줍니다.
+// 날짜는 일정마다 달라서 묶음으로 바꾸지 않습니다(scope=one에서만).
+async function updateSeries(
+  ownerId: string,
+  id: string,
+  body: unknown,
+  scope: "following" | "all",
+) {
+  const input = objectBody(body);
+  if (input.eventDate !== undefined)
+    throw new HttpError(400, "날짜는 이 일정 하나만(scope=one) 바꿀 수 있습니다.");
+  const update: Partial<EventInsert> = {};
+  if (input.title !== undefined) update.title = textField(input.title, "title", true, 200);
+  if (input.startTime !== undefined)
+    update.start_time = timeField(input.startTime, "startTime", true);
+  const endTime = timeField(input.endTime, "endTime");
+  if (endTime !== undefined) update.end_time = endTime;
+  const sessionId = optionalId(input.sessionId, "sessionId");
+  if (sessionId !== undefined) update.session_id = sessionId;
+  const categoryId = optionalId(input.categoryId, "categoryId");
+  if (categoryId !== undefined) update.category_id = categoryId;
+  if (!Object.keys(update).length) throw new HttpError(400, "수정할 값을 입력하세요.");
+  if (update.start_time !== undefined && update.end_time !== undefined)
+    assertTimes(update.start_time, update.end_time);
+
+  const current = await requireOwned("events", numericId(id), ownerId);
+  if (!current.series_id)
+    throw new HttpError(400, "반복·일괄 묶음이 아닌 일정은 scope=one으로만 수정할 수 있습니다.");
+  await requireOwnedRefs(ownerId, { sessionId, categoryId });
+  let request = getSupabase()
+    .from("events")
+    .update(update)
+    .eq("owner_id", ownerId)
+    .eq("series_id", current.series_id);
+  if (scope === "following") request = request.gte("event_date", current.event_date);
+  const { data, error } = await request
+    .select("*")
+    .order("event_date", { ascending: true })
+    .order("start_time", { ascending: true });
+  if (error) throwDatabaseError(error);
+  return (data ?? []).map(eventResponse);
+}
+
+type EventItem = { event_date: string; start_time: string; end_time: string | null };
+function eventItem(value: unknown, index: number): EventItem {
+  const item = objectBody(value);
+  const field = (name: string) => `items[${index}].${name}`;
+  const startTime = timeField(item.startTime, field("startTime"), true);
+  const endTime = timeField(item.endTime, field("endTime")) ?? null;
+  assertTimes(startTime, endTime);
+  return {
+    event_date: dateField(item.eventDate, field("eventDate"), true),
+    start_time: startTime,
+    end_time: endTime,
+  };
+}
+
+// 여러 날짜 일괄 등록(1~60개). DB 함수 한 번 호출 = 한 트랜잭션이라 하나라도 실패하면 전부 취소됩니다.
+export async function bulkCreateEvents(ownerId: string, body: unknown) {
+  const input = objectBody(body);
+  const title = textField(input.title, "title", true, 200);
+  if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 60)
+    throw new HttpError(400, "items는 1~60개의 일정 배열이어야 합니다.");
+  const items = input.items.map(eventItem);
+  const sessionId = optionalId(input.sessionId, "sessionId") ?? null;
+  const categoryId = optionalId(input.categoryId, "categoryId") ?? null;
+  await requireOwnedRefs(ownerId, { sessionId, categoryId });
+  const { data, error } = await getSupabase().rpc("bulk_create_events", {
+    p_owner_id: ownerId,
+    p_title: title,
+    p_session_id: sessionId,
+    p_category_id: categoryId,
+    p_items: items,
+  });
+  if (error) throwDatabaseError(error);
+  return (data ?? []).map(eventResponse);
+}
+
+// 반복 등록: 매주(1)·격주(2), 1~52회. 무한 반복은 없습니다.
+export async function createRecurringEvents(ownerId: string, body: unknown) {
+  const input = objectBody(body);
+  const title = textField(input.title, "title", true, 200);
+  const startDate = dateField(input.startDate, "startDate", true);
+  const startTime = timeField(input.startTime, "startTime", true);
+  const endTime = timeField(input.endTime, "endTime") ?? null;
+  assertTimes(startTime, endTime);
+  if (input.intervalWeeks !== 1 && input.intervalWeeks !== 2)
+    throw new HttpError(400, "intervalWeeks는 1(매주) 또는 2(격주)여야 합니다.");
+  const count = input.count;
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 52)
+    throw new HttpError(400, "count는 1~52 사이의 정수여야 합니다.");
+  const sessionId = optionalId(input.sessionId, "sessionId") ?? null;
+  const categoryId = optionalId(input.categoryId, "categoryId") ?? null;
+  await requireOwnedRefs(ownerId, { sessionId, categoryId });
+  const { data, error } = await getSupabase().rpc("create_recurring_events", {
+    p_owner_id: ownerId,
+    p_title: title,
+    p_session_id: sessionId,
+    p_category_id: categoryId,
+    p_start_date: startDate,
+    p_start_time: startTime,
+    p_end_time: endTime,
+    p_interval_weeks: input.intervalWeeks,
+    p_count: count,
+  });
+  if (error) throwDatabaseError(error);
+  return (data ?? []).map(eventResponse);
 }
 
 export async function changeEventStatus(ownerId: string, id: string, body: unknown) {

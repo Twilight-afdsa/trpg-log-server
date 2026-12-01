@@ -205,6 +205,9 @@ const ownerRoutes: [string, string][] = [
   ["post", "/api/sessions/1/end"],
   ["get", "/api/events?from=2026-12-01&to=2026-12-31"],
   ["post", "/api/events"],
+  ["post", "/api/events/bulk"],
+  ["post", "/api/events/recurring"],
+  ["patch", "/api/events/1?scope=all"],
   ["patch", "/api/events/1"],
   ["patch", "/api/events/1/status"],
   ["delete", "/api/events/1"],
@@ -300,4 +303,14 @@ test("일정 삭제가 기록 때문에 막히면 409와 안내 메시지로 응
   const result = await request(app).delete("/api/events/1").set("Authorization", "Bearer token");
   expect(result.status).toBe(409);
   expect(result.body.error.message).toBe("이 일정에만 연결된 기록이 있어 삭제할 수 없습니다.");
+});
+
+test("scope 쿼리와 일괄·반복 등록 경로를 서비스로 전달한다", async () => {
+  await request(app).patch("/api/events/1?scope=following").set("Authorization", "Bearer token").send({ title: "t" });
+  expect(events.updateEvent).toHaveBeenCalledWith(profile.id, "1", { title: "t" }, "following");
+  expect((await request(app).post("/api/events/bulk").set("Authorization", "Bearer token").send({})).status).toBe(201);
+  expect(events.bulkCreateEvents).toHaveBeenCalledWith(profile.id, {});
+  expect((await request(app).post("/api/events/recurring").set("Authorization", "Bearer token").send({})).status).toBe(201);
+  expect(events.createRecurringEvents).toHaveBeenCalledWith(profile.id, {});
+  expect(events.createEvent).not.toHaveBeenCalled();
 });

@@ -186,3 +186,105 @@ test("세션 상세는 그 세션에 연결된 내 일정 목록을 함께 돌�
   expect(mock.state.calls[1].table).toBe("events");
   expect(opsOf(1, "eq")).toEqual([["owner_id", ownerId], ["session_id", 3]]);
 });
+
+const series = "9a9a9a9a-1111-4111-8111-111111111111";
+const rpcArgs = (index: number) => opsOf(index, "rpc")[0][0];
+
+test("일괄 등록은 인증 사용자와 변환한 items로 bulk_create_events를 호출한다", async () => {
+  mock.state.results = [ok({ id: 1 }), ok([eventRow({ series_id: series })])];
+  const result = await events.bulkCreateEvents(ownerId, {
+    title: "회차",
+    sessionId: 1,
+    owner_id: "forged",
+    items: [{ eventDate: "2026-12-05", startTime: "21:00", endTime: "02:00" }, { eventDate: "2026-12-06", startTime: "20:00" }],
+  });
+  expect(mock.state.calls[1].table).toBe("rpc:bulk_create_events");
+  expect(rpcArgs(1)).toEqual({
+    p_owner_id: ownerId,
+    p_title: "회차",
+    p_session_id: 1,
+    p_category_id: null,
+    p_items: [
+      { event_date: "2026-12-05", start_time: "21:00", end_time: "02:00" },
+      { event_date: "2026-12-06", start_time: "20:00", end_time: null },
+    ],
+  });
+  expect(result[0]).toMatchObject({ seriesId: series });
+});
+
+test("반복 등록은 인증 사용자로 create_recurring_events를 호출한다", async () => {
+  mock.state.results = [ok([eventRow()])];
+  await events.createRecurringEvents(ownerId, {
+    title: "정기", startDate: "2026-12-01", startTime: "20:00", intervalWeeks: 2, count: 4, ownerId: "forged",
+  });
+  expect(mock.state.calls[0].table).toBe("rpc:create_recurring_events");
+  expect(rpcArgs(0)).toEqual({
+    p_owner_id: ownerId, p_title: "정기", p_session_id: null, p_category_id: null,
+    p_start_date: "2026-12-01", p_start_time: "20:00", p_end_time: null, p_interval_weeks: 2, p_count: 4,
+  });
+});
+
+const item = { eventDate: "2026-12-05", startTime: "21:00" };
+const recurring = { title: "t", startDate: "2026-12-01", startTime: "20:00", intervalWeeks: 1, count: 4 };
+test.each([
+  ["일괄: items 없음", () => events.bulkCreateEvents(ownerId, { title: "t" })],
+  ["일괄: items 0개", () => events.bulkCreateEvents(ownerId, { title: "t", items: [] })],
+  ["일괄: items 61개", () => events.bulkCreateEvents(ownerId, { title: "t", items: Array(61).fill(item) })],
+  ["일괄: 잘못된 날짜", () => events.bulkCreateEvents(ownerId, { title: "t", items: [{ ...item, eventDate: "2026-02-30" }] })],
+  ["일괄: 시작=종료", () => events.bulkCreateEvents(ownerId, { title: "t", items: [{ ...item, endTime: "21:00" }] })],
+  ["반복: 3주 간격", () => events.createRecurringEvents(ownerId, { ...recurring, intervalWeeks: 3 })],
+  ["반복: 문자열 간격", () => events.createRecurringEvents(ownerId, { ...recurring, intervalWeeks: "1" })],
+  ["반복: 0회", () => events.createRecurringEvents(ownerId, { ...recurring, count: 0 })],
+  ["반복: 53회", () => events.createRecurringEvents(ownerId, { ...recurring, count: 53 })],
+  ["반복: 소수 횟수", () => events.createRecurringEvents(ownerId, { ...recurring, count: 2.5 })],
+  ["scope: 잘못된 값", () => events.updateEvent(ownerId, "5", { title: "t" }, "series")],
+  ["scope: following 날짜 변경", () => events.updateEvent(ownerId, "5", { eventDate: "2026-12-07" }, "following")],
+  ["scope: all 날짜 변경", () => events.updateEvent(ownerId, "5", { eventDate: "2026-12-07" }, "all")],
+])("범위 밖 입력(%s)은 DB 호출 없이 400이다", async (_name, run) => {
+  await expect(run()).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
+});
+
+test("scope=following은 같은 series_id·이 날짜 이후를, owner_id 조건과 함께 한 문장으로 바꾼다", async () => {
+  mock.state.results = [ok(eventRow({ series_id: series })), ok([eventRow({ series_id: series, title: "새 제목" })])];
+  const result = await events.updateEvent(ownerId, "5", { title: "새 제목", owner_id: "forged" }, "following");
+  expect(mock.state.calls).toHaveLength(2);
+  expect(opsOf(1, "update")[0][0]).toEqual({ title: "새 제목" });
+  expect(opsOf(1, "eq")).toEqual([["owner_id", ownerId], ["series_id", series]]);
+  expect(opsOf(1, "gte")).toEqual([["event_date", "2026-12-05"]]);
+  expect(result).toEqual([expect.objectContaining({ title: "새 제목" })]);
+});
+
+test("scope=all은 날짜 조건 없이 같은 series_id 전체를 바꾼다", async () => {
+  mock.state.results = [ok(eventRow({ series_id: series })), ok([])];
+  await events.updateEvent(ownerId, "5", { startTime: "19:00" }, "all");
+  expect(opsOf(1, "eq")).toEqual([["owner_id", ownerId], ["series_id", series]]);
+  expect(opsOf(1, "gte")).toEqual([]);
+});
+
+test("scope 기본값은 one이고 날짜도 바꿀 수 있다", async () => {
+  mock.state.results = [ok(eventRow()), ok(eventRow({ event_date: "2026-12-07" }))];
+  const result = await events.updateEvent(ownerId, "5", { eventDate: "2026-12-07" });
+  expect(opsOf(1, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
+  expect(result).toMatchObject({ eventDate: "2026-12-07" });
+});
+
+test("묶음이 아닌 일정(series_id 없음)을 following으로 수정하면 400이고 update하지 않는다", async () => {
+  mock.state.results = [ok(eventRow({ series_id: null }))];
+  await expect(events.updateEvent(ownerId, "5", { title: "t" }, "following")).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(1);
+});
+
+test("남의 일정을 묶음 수정하면 404이고 update하지 않는다", async () => {
+  mock.state.results = [ok(null)];
+  await expect(events.updateEvent(ownerId, "5", { title: "t" }, "all")).rejects.toMatchObject({ statusCode: 404 });
+  expect(mock.state.calls).toHaveLength(1);
+});
+
+test("남의 세션으로 일괄 등록하면 404이고 RPC를 호출하지 않는다", async () => {
+  mock.state.results = [ok(null)];
+  await expect(
+    events.bulkCreateEvents(ownerId, { title: "t", sessionId: 9, items: [item] }),
+  ).rejects.toMatchObject({ statusCode: 404 });
+  expect(mock.state.calls.map((c) => c.table)).toEqual(["sessions"]);
+});

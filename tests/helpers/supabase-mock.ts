@@ -32,9 +32,14 @@ export function createSupabaseMock() {
     );
     return proxy;
   }
+  // rpc(name, args)도 호출 기록을 남기고 results의 다음 결과를 돌려줍니다. table은 "rpc:이름"입니다.
+  function rpc(name: string, args: unknown) {
+    state.calls.push({ table: `rpc:${name}`, ops: [["rpc", [args]]] });
+    return Promise.resolve(next());
+  }
   return {
     state,
-    client: { from },
+    client: { from, rpc },
     reset() {
       state.results = [];
       state.calls = [];

@@ -6,6 +6,8 @@ const router = Router();
 router.use(isAuthenticated);
 router.get("/", controller.list);
 router.post("/", controller.create);
+router.post("/bulk", controller.bulkCreate);
+router.post("/recurring", controller.createRecurring);
 router.patch("/:id/status", controller.changeStatus);
 router.patch("/:id", controller.update);
 router.delete("/:id", controller.remove);

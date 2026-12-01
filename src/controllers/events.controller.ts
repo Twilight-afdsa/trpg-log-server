@@ -17,7 +17,24 @@ export const create = asyncHandler(async (req, res) => {
 export const update = asyncHandler(async (req, res) => {
   res.json({
     success: true,
-    data: await service.updateEvent(req.auth!.id, req.params.id, req.body),
+    data: await service.updateEvent(
+      req.auth!.id,
+      req.params.id,
+      req.body,
+      req.query.scope,
+    ),
+  });
+});
+export const bulkCreate = asyncHandler(async (req, res) => {
+  res.status(201).json({
+    success: true,
+    data: await service.bulkCreateEvents(req.auth!.id, req.body),
+  });
+});
+export const createRecurring = asyncHandler(async (req, res) => {
+  res.status(201).json({
+    success: true,
+    data: await service.createRecurringEvents(req.auth!.id, req.body),
   });
 });
 export const changeStatus = asyncHandler(async (req, res) => {
