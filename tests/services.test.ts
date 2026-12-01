@@ -24,6 +24,11 @@ const actor: AppUser = {
   provider: "email",
   userType: "user",
   isActive: true,
+  mainRule: "",
+  playRole: "both",
+  platforms: [],
+  bio: "",
+  isPublic: false,
   createdAt: "",
   updatedAt: "",
 };

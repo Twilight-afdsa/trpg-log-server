@@ -148,6 +148,11 @@ test("프로필 응답에는 UUID와 camelCase 역할이 있다", async () => {
     id: profile.id,
     userType: "user",
     isActive: true,
+    mainRule: "",
+    playRole: "both",
+    platforms: [],
+    bio: "",
+    isPublic: false,
   });
   expect(response.body.data.user).not.toHaveProperty("password");
   expect(client.auth.getUser).toHaveBeenCalledWith("token");

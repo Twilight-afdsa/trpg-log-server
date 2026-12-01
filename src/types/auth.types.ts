@@ -9,6 +9,12 @@ export function profileResponse(row: ProfileRow) {
     provider: row.provider,
     userType: row.user_type,
     isActive: row.is_active,
+    // 프로필 확장(F20)
+    mainRule: row.main_rule,
+    playRole: row.play_role,
+    platforms: row.platforms,
+    bio: row.bio,
+    isPublic: row.is_public,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
