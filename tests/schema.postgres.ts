@@ -182,6 +182,7 @@ test("브라우저 역할은 9개 테이블·RPC에 접근할 수 없고 서버 
     ["select public.bulk_create_events($1,'t',null,null,'[]'::jsonb)", [userId]],
     ["select public.create_recurring_events($1,'t',null,null,'2026-12-01','20:00',null,1,1)", [userId]],
     ["select public.confirm_poll(1,$1,'[]'::jsonb)", [userId]],
+    ["select public.create_poll($1,'t',null,array['2026-12-05']::date[],array['A'])", [userId]],
   ] as const;
   for (const role of ["anon", "authenticated"]) {
     await db.exec(`set role ${role}`);
@@ -517,4 +518,69 @@ test("계정을 삭제하면 일정에만 달린 기록이 있어도 모든 데�
   for (const table of tables.filter((t) => t !== "profiles"))
     assert.equal(await count(table), 0, table);
   assert.equal(await count("profiles"), 1);
+});
+
+test("조율 만들기는 조율·날짜·멤버를 함께 만들고 조율 행을 반환한다", async () => {
+  const sessionId = await createSession();
+  const { rows } = await db.query<{ id: number; owner_id: string; session_id: number; status: string; share_token: string }>(
+    "select * from public.create_poll($1,'첫 조율',$2,$3::date[],$4::text[])",
+    [userId, sessionId, ["2026-12-12", "2026-12-05"], [" 멤버A ", "멤버B"]],
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].owner_id, userId);
+  assert.equal(rows[0].session_id, sessionId);
+  assert.equal(rows[0].status, "open");
+  assert.ok(rows[0].share_token);
+  const dates = await db.query<{ d: string }>(
+    "select poll_date::text as d from public.poll_dates where poll_id=$1 order by poll_date",
+    [rows[0].id],
+  );
+  assert.deepEqual(dates.rows.map((r) => r.d), ["2026-12-05", "2026-12-12"]);
+  const members = await db.query<{ name: string }>(
+    "select name from public.poll_members where poll_id=$1 order by id",
+    [rows[0].id],
+  );
+  assert.deepEqual(members.rows.map((r) => r.name), ["멤버A", "멤버B"]);
+});
+
+test("조율 만들기는 중복·범위 오류와 중간 실패 시 아무것도 남기지 않는다", async () => {
+  const bad: [string[], string[]][] = [
+    [["2026-12-05"], ["멤버A", " 멤버A"]],
+    [["2026-12-05", "2026-12-05"], ["멤버A"]],
+    [[], ["멤버A"]],
+    [["2026-12-05"], []],
+    [["2026-12-05"], [" "]],
+    [["2026-12-05"], ["가".repeat(41)]],
+    // 날짜 32개(2027-01-01 ~ 2027-02-01)
+    [Array.from({ length: 32 }, (_, i) => new Date(Date.UTC(2027, 0, 1 + i)).toISOString().slice(0, 10)), ["멤버A"]],
+    [["2026-12-05"], Array.from({ length: 31 }, (_, i) => `멤버${i}`)],
+  ];
+  for (const [dates, members] of bad)
+    await assert.rejects(
+      db.query("select * from public.create_poll($1,'조율',null,$2::date[],$3::text[])", [userId, dates, members]),
+      /INVALID_ITEMS/,
+    );
+  // 검사를 통과한 뒤 멤버 insert에서 실패해도 앞에서 만든 조율·날짜가 롤백되어야 합니다.
+  await db.exec(`create function public.fail_update() returns trigger language plpgsql as $$ begin raise exception 'forced failure'; end $$;
+    create trigger fail_update before insert on public.poll_members for each row execute function public.fail_update();`);
+  await assert.rejects(
+    db.query("select * from public.create_poll($1,'조율',null,$2::date[],$3::text[])", [userId, ["2026-12-05"], ["멤버A"]]),
+    /forced failure/,
+  );
+  for (const table of ["polls", "poll_dates", "poll_members"])
+    assert.equal(await count(table), 0, table);
+});
+
+test("조율 만들기는 다른 사람의 세션과 비활성 계정을 거절한다", async () => {
+  const otherSession = await createSession(adminId);
+  await assert.rejects(
+    db.query("select * from public.create_poll($1,'조율',$2,$3::date[],$4::text[])", [userId, otherSession, ["2026-12-05"], ["멤버A"]]),
+    /SESSION_NOT_FOUND/,
+  );
+  await db.query("update public.profiles set is_active=false where id=$1", [userId]);
+  await assert.rejects(
+    db.query("select * from public.create_poll($1,'조율',null,$2::date[],$3::text[])", [userId, ["2026-12-05"], ["멤버A"]]),
+    /OWNER_NOT_ACTIVE/,
+  );
+  assert.equal(await count("polls"), 0);
 });

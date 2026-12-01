@@ -292,6 +292,32 @@ begin
   update public.polls set status='confirmed' where id=p_poll_id;
 end $$;
 
+-- 조율 만들기: 조율·후보 날짜·멤버를 한 트랜잭션으로 만듭니다. 중간에 실패하면 조율도 남지 않습니다.
+-- 날짜 1~31개, 멤버 1~30명. 날짜·이름(앞뒤 공백 제거 후) 중복이나 범위를 벗어나면 INVALID_ITEMS입니다.
+create or replace function public.create_poll(
+  p_owner_id uuid,p_title text,p_session_id bigint,p_dates date[],p_members text[])
+returns setof public.polls language plpgsql security invoker set search_path='' as $$
+declare target public.polls; v_names text[];
+begin
+  perform public.trpg_check_event_owner(p_owner_id,p_session_id,null);
+  if coalesce(cardinality(p_dates),0) not between 1 and 31
+     or array_position(p_dates,null) is not null
+     or (select count(distinct d) from unnest(p_dates) as d)<>cardinality(p_dates) then
+    raise exception 'INVALID_ITEMS' using errcode='23514';
+  end if;
+  select array_agg(btrim(m)) into v_names from unnest(p_members) as m;
+  if coalesce(cardinality(v_names),0) not between 1 and 30
+     or array_position(v_names,null) is not null
+     or exists (select 1 from unnest(v_names) as n where length(n) not between 1 and 40)
+     or (select count(distinct n) from unnest(v_names) as n)<>cardinality(v_names) then
+    raise exception 'INVALID_ITEMS' using errcode='23514';
+  end if;
+  insert into public.polls(owner_id,session_id,title) values (p_owner_id,p_session_id,p_title) returning * into target;
+  insert into public.poll_dates(poll_id,poll_date) select target.id,d from unnest(p_dates) as d order by d;
+  insert into public.poll_members(poll_id,name) select target.id,n from unnest(v_names) with ordinality as x(n,i) order by i;
+  return next target;
+end $$;
+
 -- ───────────────────────── 권한 ─────────────────────────
 -- 브라우저는 Auth만 사용하고 업무 데이터는 Express의 서버용 키로 접근합니다.
 -- 모든 테이블에 RLS를 켜되 사용자별 정책은 두지 않습니다(본인 검증은 서버의 owner_id 검사).
@@ -316,11 +342,13 @@ revoke all on function public.foodmap_touch_updated_at(),public.foodmap_handle_n
   public.trpg_check_event_owner(uuid,bigint,bigint),
   public.bulk_create_events(uuid,text,bigint,bigint,jsonb),
   public.create_recurring_events(uuid,text,bigint,bigint,date,time,time,integer,integer),
-  public.confirm_poll(bigint,uuid,jsonb) from public,anon,authenticated;
+  public.confirm_poll(bigint,uuid,jsonb),
+  public.create_poll(uuid,text,bigint,date[],text[]) from public,anon,authenticated;
 grant execute on function public.set_foodmap_user_type(uuid,text),public.deactivate_foodmap_account(uuid),
   public.trpg_check_event_owner(uuid,bigint,bigint),
   public.bulk_create_events(uuid,text,bigint,bigint,jsonb),
   public.create_recurring_events(uuid,text,bigint,bigint,date,time,time,integer,integer),
-  public.confirm_poll(bigint,uuid,jsonb) to service_role;
+  public.confirm_poll(bigint,uuid,jsonb),
+  public.create_poll(uuid,text,bigint,date[],text[]) to service_role;
 notify pgrst,'reload schema';
 commit;

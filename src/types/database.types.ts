@@ -175,6 +175,16 @@ export interface Database {
         };
         Returns: EventRow[];
       };
+      create_poll: {
+        Args: {
+          p_owner_id: string;
+          p_title: string;
+          p_session_id: number | null;
+          p_dates: string[];
+          p_members: string[];
+        };
+        Returns: PollRow[];
+      };
     };
     Enums: Record<never, never>;
     CompositeTypes: Record<never, never>;
