@@ -45,6 +45,7 @@ test("비로그인 상태에서 세 방식의 사용 가능 여부만 반환한�
   const response = await request(app).get("/api/auth/providers");
   expect(response.status).toBe(200);
   expect(response.body).toEqual({
+    success: true,
     data: {
       email: { provider: "email", enabled: true },
       google: { provider: "google", enabled: true },

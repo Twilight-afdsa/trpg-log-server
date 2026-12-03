@@ -22,6 +22,7 @@ const eventRow = (patch: Record<string, unknown> = {}) => ({
   end_time: "02:00:00",
   status: "planned",
   series_id: null,
+  is_public: true,
   created_at: "",
   updated_at: "",
   ...patch,
@@ -52,6 +53,7 @@ test("일정 등록은 본문의 owner_id를 무시하고 인증 사용자로 �
     session_id: null,
     category_id: null,
     status: "planned",
+    is_public: true,
   });
   // 종료(02:00)가 시작(21:00)보다 이른 '자정을 넘기는 일정'은 그대로 통과합니다.
   expect(result).toMatchObject({ startTime: "21:00", endTime: "02:00", status: "planned" });
@@ -289,4 +291,113 @@ test("남의 세션으로 일괄 등록하면 404이고 RPC를 호출하지 않�
     events.bulkCreateEvents(ownerId, { title: "t", sessionId: 9, items: [item] }),
   ).rejects.toMatchObject({ statusCode: 404 });
   expect(mock.state.calls.map((c) => c.table)).toEqual(["sessions"]);
+});
+
+// ───────────── 일정 공개 여부·상세·공개 조회 ─────────────
+const tables = () => mock.state.calls.map((c) => c.table);
+const otherOwner = "22222222-2222-4222-8222-222222222222";
+const publicLeak = /owner|session|poll|series|categoryId|createdAt|updatedAt|isPublic/i;
+
+test("일정 등록은 isPublic:false를 저장하고, 잘못된 값이면 400이며 insert하지 않는다", async () => {
+  mock.state.results = [ok(eventRow({ is_public: false }))];
+  const result = await events.createEvent(ownerId, {
+    title: "비밀 회차", eventDate: "2026-12-05", startTime: "21:00", isPublic: false,
+  });
+  expect(opsOf(0, "insert")[0][0]).toMatchObject({ is_public: false });
+  expect(result).toMatchObject({ isPublic: false });
+  mock.reset();
+  await expect(
+    events.createEvent(ownerId, { title: "t", eventDate: "2026-12-05", startTime: "21:00", isPublic: "no" }),
+  ).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
+});
+
+test("일정 수정(one·묶음)은 isPublic만 보내도 바꾼다", async () => {
+  mock.state.results = [ok(eventRow()), ok(eventRow({ is_public: false }))];
+  await events.updateEvent(ownerId, "5", { isPublic: false });
+  expect(opsOf(1, "update")[0][0]).toEqual({ is_public: false });
+  expect(opsOf(1, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
+  mock.reset();
+  mock.state.results = [ok(eventRow({ series_id: "s1" })), ok([eventRow({ series_id: "s1" })])];
+  await events.updateEvent(ownerId, "5", { isPublic: true }, "all");
+  expect(opsOf(1, "update")[0][0]).toEqual({ is_public: true });
+});
+
+test("남의 비공개 일정을 수정하면 404이고 update하지 않는다", async () => {
+  mock.state.results = [ok(null)];
+  await expect(events.updateEvent(ownerId, "5", { isPublic: true, title: "탈취" })).rejects.toMatchObject({
+    statusCode: 404,
+    message: "일정을 찾을 수 없습니다.",
+  });
+  expect(opsOf(0, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
+  expect(mock.state.calls).toHaveLength(1);
+  expect(namesOf(0)).not.toContain("update");
+});
+
+test("본인 일정 상세는 공개·비공개 모두 돌려주고, 남의 일정은 404다", async () => {
+  mock.state.results = [ok(eventRow({ is_public: false }))];
+  await expect(events.getEvent(ownerId, "5")).resolves.toMatchObject({ id: 5, isPublic: false });
+  expect(opsOf(0, "eq")).toEqual([["id", 5], ["owner_id", ownerId]]);
+  mock.reset();
+  mock.state.results = [ok(null)];
+  await expect(events.getEvent(ownerId, "5")).rejects.toMatchObject({ statusCode: 404 });
+});
+
+test("본인 일정 목록은 is_public 조건 없이 조회한다", async () => {
+  mock.state.results = [ok([eventRow(), eventRow({ id: 6, is_public: false })])];
+  const result = await events.listEvents(ownerId, { from: "2026-12-01", to: "2026-12-31" });
+  expect(opsOf(0, "eq")).toEqual([["owner_id", ownerId]]);
+  expect(result.map((e) => e.isPublic)).toEqual([true, false]);
+});
+
+test("공개 일정 목록은 활성 주인의 공개 일정만, 공개 열만 읽고 카테고리 이름·색을 붙인다", async () => {
+  mock.state.results = [
+    ok({ id: otherOwner }),
+    ok([
+      { id: 5, title: "1회차", event_date: "2026-12-05", start_time: "21:00:00", end_time: null, status: "planned", category_id: 3 },
+      { id: 6, title: "개인", event_date: "2026-12-06", start_time: "10:00:00", end_time: "11:00:00", status: "done", category_id: null },
+    ]),
+    ok([{ id: 3, name: "정기", color: "#ffaa00" }]),
+  ];
+  const result = await events.listPublicEvents({ owner: otherOwner, from: "2026-12-01", to: "2026-12-31" });
+  expect(tables()).toEqual(["profiles", "events", "categories"]);
+  expect(opsOf(0, "eq")).toEqual([["id", otherOwner], ["is_active", true]]);
+  expect(opsOf(1, "select")[0][0]).toBe("id,title,event_date,start_time,end_time,status,category_id");
+  expect(opsOf(1, "eq")).toEqual([["owner_id", otherOwner], ["is_public", true]]);
+  expect(opsOf(2, "eq")).toEqual([["owner_id", otherOwner]]);
+  expect(opsOf(2, "in")).toEqual([["id", [3]]]);
+  expect(result).toEqual([
+    { id: 5, title: "1회차", eventDate: "2026-12-05", startTime: "21:00", endTime: null, status: "planned", category: { name: "정기", color: "#ffaa00" } },
+    { id: 6, title: "개인", eventDate: "2026-12-06", startTime: "10:00", endTime: "11:00", status: "done", category: null },
+  ]);
+  expect(JSON.stringify(result)).not.toMatch(publicLeak);
+});
+
+test("공개 일정 목록: owner 누락·형식 오류·기간 누락은 400, 없거나 비활성 주인은 404", async () => {
+  await expect(events.listPublicEvents({ from: "2026-12-01", to: "2026-12-31" })).rejects.toMatchObject({ statusCode: 400 });
+  await expect(events.listPublicEvents({ owner: "x", from: "2026-12-01", to: "2026-12-31" })).rejects.toMatchObject({ statusCode: 400 });
+  await expect(events.listPublicEvents({ owner: otherOwner })).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
+  mock.state.results = [ok(null)];
+  await expect(
+    events.listPublicEvents({ owner: otherOwner, from: "2026-12-01", to: "2026-12-31" }),
+  ).rejects.toMatchObject({ statusCode: 404 });
+  expect(tables()).toEqual(["profiles"]);
+});
+
+test("공개 일정 상세: 공개 일정은 owner_id 없이 돌려주고, 비공개·없는 일정·비활성 주인은 404", async () => {
+  const row = { id: 5, title: "1회차", event_date: "2026-12-05", start_time: "21:00:00", end_time: null, status: "planned", category_id: null, owner_id: otherOwner };
+  mock.state.results = [ok(row), ok({ id: otherOwner })];
+  const result = await events.getPublicEvent("5");
+  expect(opsOf(0, "eq")).toEqual([["id", 5], ["is_public", true]]);
+  expect(result).toEqual({ id: 5, title: "1회차", eventDate: "2026-12-05", startTime: "21:00", endTime: null, status: "planned", category: null });
+  expect(JSON.stringify(result)).not.toMatch(publicLeak);
+  expect(JSON.stringify(result)).not.toContain(otherOwner);
+
+  mock.reset();
+  mock.state.results = [ok(null)];
+  await expect(events.getPublicEvent("5")).rejects.toMatchObject({ statusCode: 404, message: "일정을 찾을 수 없습니다." });
+  mock.reset();
+  mock.state.results = [ok(row), ok(null)];
+  await expect(events.getPublicEvent("5")).rejects.toMatchObject({ statusCode: 404, message: "일정을 찾을 수 없습니다." });
 });

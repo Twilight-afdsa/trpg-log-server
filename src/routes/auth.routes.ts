@@ -13,7 +13,7 @@ export default function createAuthRouter() {
     asyncHandler(async (_req, res) => {
       res
         .set("Cache-Control", "no-store")
-        .json({ data: await readProviders() });
+        .json({ success: true, data: await readProviders() });
     }),
   );
   router.get("/me", isAuthenticated, profile);

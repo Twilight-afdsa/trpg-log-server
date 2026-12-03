@@ -275,6 +275,7 @@ const ownerRoutes: [string, string][] = [
   ["patch", "/api/events/1"],
   ["patch", "/api/events/1/status"],
   ["delete", "/api/events/1"],
+  ["get", "/api/events/1"],
   ["get", "/api/polls"],
   ["get", "/api/polls/1"],
   ["post", "/api/polls"],
@@ -455,4 +456,51 @@ test("공유 응답 저장에 잘못된 토큰을 붙이면 비회원으로 넘�
     .set("Authorization", "Bearer invalid")
     .send({});
   expect(result.status).toBe(401);
+});
+
+test("공개 일정 주소는 비회원도 200이고, /public이 /:id(로그인 필요)보다 먼저 잡힌다", async () => {
+  const card = { id: 5, title: "1회차", eventDate: "2026-12-05", startTime: "21:00", endTime: null, status: "planned" as const, category: null };
+  jest.mocked(events.listPublicEvents).mockResolvedValue([card]);
+  jest.mocked(events.getPublicEvent).mockResolvedValue(card);
+  const listed = await request(app).get(`/api/events/public?owner=${profile.id}&from=2026-12-01&to=2026-12-31`);
+  expect(listed.status).toBe(200);
+  expect(listed.headers["cache-control"]).toBe("no-store");
+  expect(listed.body).toEqual({ success: true, data: [card] });
+  expect(events.listPublicEvents).toHaveBeenCalledWith({ owner: profile.id, from: "2026-12-01", to: "2026-12-31" });
+  const detail = await request(app).get("/api/events/public/5");
+  expect(detail.status).toBe(200);
+  expect(events.getPublicEvent).toHaveBeenCalledWith("5");
+  expect(client.auth.getUser).not.toHaveBeenCalled();
+  expect(events.getEvent).not.toHaveBeenCalled();
+
+  jest.mocked(events.getPublicEvent).mockRejectedValue(new HttpError(404, "일정을 찾을 수 없습니다."));
+  const hidden = await request(app).get("/api/events/public/6");
+  expect(hidden.status).toBe(404);
+  expect(hidden.body).toMatchObject({ success: false, error: { message: "일정을 찾을 수 없습니다." } });
+});
+test("본인 일정 상세는 인증 사용자 ID로 서비스를 호출한다", async () => {
+  jest.mocked(events.getEvent).mockResolvedValue({ id: 1 } as Awaited<ReturnType<typeof events.getEvent>>);
+  const result = await request(app).get("/api/events/1").set("Authorization", "Bearer token");
+  expect(result.status).toBe(200);
+  expect(events.getEvent).toHaveBeenCalledWith(profile.id, "1");
+});
+test("404·오류·계정 비활성화 응답은 { success, data } / { success:false, message, error:{message} } 형식이다", async () => {
+  const missing = await request(app).get("/api/nothing");
+  expect(missing.status).toBe(404);
+  expect(missing.body).toEqual({
+    success: false,
+    message: "Resource not found",
+    error: { message: "Resource not found" },
+  });
+  jest.mocked(sessions.getSession).mockRejectedValue(new HttpError(404, "세션을 찾을 수 없습니다."));
+  const failed = await request(app).get("/api/sessions/9").set("Authorization", "Bearer token");
+  expect(failed.body).toEqual({
+    success: false,
+    message: "세션을 찾을 수 없습니다.",
+    error: { message: "세션을 찾을 수 없습니다." },
+  });
+  const deactivated = await request(app).delete("/api/users/account").set("Authorization", "Bearer token");
+  expect(deactivated.status).toBe(200);
+  expect(deactivated.body).toEqual({ success: true, data: null, message: "계정을 비활성화했습니다." });
+  expect(users.deactivateAccount).toHaveBeenCalledWith(profile.id);
 });

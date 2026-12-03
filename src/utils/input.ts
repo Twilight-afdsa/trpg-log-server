@@ -150,3 +150,23 @@ export function tokenField(value: unknown): string {
     return value.toLowerCase();
   throw new HttpError(404, "링크를 찾을 수 없습니다.");
 }
+
+/** 문자열 배열(예: 플랫폼 목록). 항목은 앞뒤 공백을 자르고 빈 항목·중복은 뺍니다. */
+export function stringListField(
+  value: unknown,
+  field: string,
+  maxItems = 10,
+  maxLength = 40,
+): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length > maxItems ||
+    value.some((item) => typeof item !== "string" || item.trim().length > maxLength)
+  )
+    throw new HttpError(
+      400,
+      `'${field}'는 ${maxLength}자 이하 문자열 ${maxItems}개 이하의 배열이어야 합니다.`,
+    );
+  return [...new Set((value as string[]).map((item) => item.trim()).filter(Boolean))];
+}

@@ -47,3 +47,17 @@ export const remove = asyncHandler(async (req, res) => {
   await service.deleteEvent(req.auth!.id, req.params.id);
   res.status(204).send();
 });
+export const get = asyncHandler(async (req, res) => {
+  res.json({
+    success: true,
+    data: await service.getEvent(req.auth!.id, req.params.id),
+  });
+});
+
+// 공개 조회는 로그인하지 않아도 됩니다. 주인 ID는 쿼리(owner)로만 받습니다.
+export const listPublic = asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await service.listPublicEvents(req.query) });
+});
+export const getPublic = asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await service.getPublicEvent(req.params.id) });
+});

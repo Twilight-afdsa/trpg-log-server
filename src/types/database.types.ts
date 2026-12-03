@@ -79,6 +79,7 @@ export type EventRow = {
   end_time: string | null;
   status: "planned" | "in_progress" | "done";
   series_id: string | null;
+  is_public: boolean;
   created_at: string;
   updated_at: string;
 };

@@ -1,26 +1,48 @@
 import { getSupabase, throwDatabaseError } from "../config/supabase";
 import { profileResponse } from "../types/auth.types";
 import HttpError from "../utils/httpError";
-import { booleanField, objectBody, textField, uuid } from "../utils/input";
+import {
+  booleanField,
+  enumField,
+  objectBody,
+  stringListField,
+  textField,
+  uuid,
+} from "../utils/input";
+import type { ProfileRow } from "../types/database.types";
 
+// 관리자 사용자 목록. 비활성 계정도 포함하고 isActive로 구분합니다(다시 활성화할 수 있도록).
 export async function getAllUsers() {
   const { data, error } = await getSupabase()
     .from("profiles")
     .select("*")
-    .eq("is_active", true)
     .order("created_at", { ascending: false });
   if (error) throwDatabaseError(error);
   return (data ?? []).map(profileResponse);
 }
+const playRoles = ["gm", "pl", "both"] as const;
 export async function updateProfile(id: string, body: unknown) {
   const input = objectBody(body);
-  const update: { name?: string; avatar?: string } = {};
+  // 역할(user_type)·활성 여부(is_active)는 본문에 있어도 읽지 않습니다. 아래 열만 바꿉니다.
+  const update: Partial<
+    Pick<ProfileRow, "name" | "avatar" | "main_rule" | "play_role" | "platforms" | "bio" | "is_public">
+  > = {};
   if (input.name !== undefined)
     update.name = textField(input.name, "name", true, 80);
   if (input.avatar !== undefined)
     update.avatar = textField(input.avatar, "avatar");
+  // 프로필 확장(F20)
+  if (input.mainRule !== undefined)
+    update.main_rule = textField(input.mainRule, "mainRule", false, 100);
+  const playRole = enumField(input.playRole, "playRole", playRoles);
+  if (playRole !== undefined) update.play_role = playRole;
+  const platforms = stringListField(input.platforms, "platforms");
+  if (platforms !== undefined) update.platforms = platforms;
+  if (input.bio !== undefined) update.bio = textField(input.bio, "bio", false, 2000);
+  const isPublic = booleanField(input.isPublic, "isPublic");
+  if (isPublic !== undefined) update.is_public = isPublic;
   if (!Object.keys(update).length)
-    throw new HttpError(400, "수정할 이름 또는 아바타를 입력하세요.");
+    throw new HttpError(400, "수정할 프로필 값을 입력하세요.");
   const { data, error } = await getSupabase()
     .from("profiles")
     .update(update)

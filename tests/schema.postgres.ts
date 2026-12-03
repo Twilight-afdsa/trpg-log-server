@@ -584,3 +584,40 @@ test("조율 만들기는 다른 사람의 세션과 비활성 계정을 거절�
   );
   assert.equal(await count("polls"), 0);
 });
+
+test("일정 공개 여부는 기본값이 공개(true)이고, 일괄·반복·조율 확정 RPC로 만든 일정도 공개다", async () => {
+  const direct = await one<{ is_public: boolean }>(
+    "insert into public.events(owner_id,title,event_date,start_time) values ($1,'직접','2026-12-01','20:00') returning is_public",
+    [userId],
+  );
+  assert.equal(direct.is_public, true);
+  const hidden = await one<{ is_public: boolean }>(
+    "insert into public.events(owner_id,title,event_date,start_time,is_public) values ($1,'비공개','2026-12-01','20:00',false) returning is_public",
+    [userId],
+  );
+  assert.equal(hidden.is_public, false);
+  await assert.rejects(
+    db.query(
+      "insert into public.events(owner_id,title,event_date,start_time,is_public) values ($1,'널','2026-12-01','20:00',null)",
+      [userId],
+    ),
+    { code: "23502" },
+  );
+  const bulk = await db.query<{ is_public: boolean }>(
+    "select * from public.bulk_create_events($1,'일괄',null,null,$2::jsonb)",
+    [userId, JSON.stringify([{ event_date: "2026-12-02", start_time: "20:00", end_time: null }])],
+  );
+  const recurring = await db.query<{ is_public: boolean }>(
+    "select * from public.create_recurring_events($1,'매주',null,null,'2026-12-03','20:00',null,1,2)",
+    [userId],
+  );
+  const poll = await createPoll();
+  const confirmed = await db.query<{ is_public: boolean }>(
+    "select * from public.confirm_poll($1,$2,$3::jsonb)",
+    [poll.id, userId, JSON.stringify(poll.dateIds.map((id) => ({ poll_date_id: id, start_time: "20:00" })))],
+  );
+  for (const rows of [bulk.rows, recurring.rows, confirmed.rows]) {
+    assert.ok(rows.length > 0);
+    assert.ok(rows.every((row) => row.is_public === true));
+  }
+});

@@ -1,8 +1,9 @@
 import { getSupabase, throwDatabaseError } from "../config/supabase";
-import { eventResponse } from "../models/event.model";
+import { eventResponse, publicEventResponse, type PublicCategory } from "../models/event.model";
 import type { EventInsert } from "../types/database.types";
 import HttpError from "../utils/httpError";
 import {
+  booleanField,
   dateField,
   enumField,
   numericId,
@@ -10,6 +11,7 @@ import {
   optionalId,
   textField,
   timeField,
+  uuid,
 } from "../utils/input";
 import { searchFilter } from "../utils/search";
 import { requireOwned, requireOwnedRefs } from "./ownership.service";
@@ -28,13 +30,19 @@ export function assertTimes(startTime: string, endTime: string | null) {
 }
 
 // owner_id는 항상 인증 사용자(ownerId)에서 가져옵니다. 요청 본문의 ownerId·owner_id는 읽지 않습니다.
-export async function listEvents(ownerId: string, query: Record<string, unknown>) {
+function dateRange(query: Record<string, unknown>) {
   const from = dateField(query.from, "from", true);
   const to = dateField(query.to, "to", true);
   const range = dayNumber(to) - dayNumber(from);
   if (range < 0) throw new HttpError(400, "'to'는 'from'과 같거나 이후여야 합니다.");
   if (range > MAX_RANGE_DAYS)
     throw new HttpError(400, `한 번에 ${MAX_RANGE_DAYS}일(약 3개월)까지만 조회할 수 있습니다.`);
+  return { from, to };
+}
+
+// 본인 일정은 공개·비공개 모두 돌려줍니다.
+export async function listEvents(ownerId: string, query: Record<string, unknown>) {
+  const { from, to } = dateRange(query);
   const status = enumField(query.status, "status", statuses);
   const categoryId = optionalId(query.category, "category");
   const sessionId = optionalId(query.session, "session");
@@ -55,6 +63,11 @@ export async function listEvents(ownerId: string, query: Record<string, unknown>
     .order("start_time", { ascending: true });
   if (error) throwDatabaseError(error);
   return (data ?? []).map(eventResponse);
+}
+
+// 본인 일정 상세. 남의 일정이나 없는 일정은 404입니다.
+export async function getEvent(ownerId: string, id: string) {
+  return eventResponse(await requireOwned("events", numericId(id), ownerId));
 }
 
 // 세션 상세(GET /api/sessions/:id)에서 쓰는 일정 목록입니다. 세션 주인 확인은 호출하는 쪽에서 합니다.
@@ -86,6 +99,7 @@ export async function createEvent(ownerId: string, body: unknown) {
     session_id: sessionId,
     category_id: categoryId,
     status: enumField(input.status, "status", statuses) ?? "planned",
+    is_public: booleanField(input.isPublic, "isPublic") ?? true,
   };
   await requireOwnedRefs(ownerId, { sessionId, categoryId });
   const { data, error } = await getSupabase()
@@ -118,6 +132,8 @@ export async function updateEvent(ownerId: string, id: string, body: unknown, sc
   if (sessionId !== undefined) update.session_id = sessionId;
   const categoryId = optionalId(input.categoryId, "categoryId");
   if (categoryId !== undefined) update.category_id = categoryId;
+  const isPublic = booleanField(input.isPublic, "isPublic");
+  if (isPublic !== undefined) update.is_public = isPublic;
   if (!Object.keys(update).length) throw new HttpError(400, "수정할 값을 입력하세요.");
   if (update.start_time !== undefined && update.end_time !== undefined)
     assertTimes(update.start_time, update.end_time);
@@ -162,6 +178,8 @@ async function updateSeries(
   if (sessionId !== undefined) update.session_id = sessionId;
   const categoryId = optionalId(input.categoryId, "categoryId");
   if (categoryId !== undefined) update.category_id = categoryId;
+  const isPublic = booleanField(input.isPublic, "isPublic");
+  if (isPublic !== undefined) update.is_public = isPublic;
   if (!Object.keys(update).length) throw new HttpError(400, "수정할 값을 입력하세요.");
   if (update.start_time !== undefined && update.end_time !== undefined)
     assertTimes(update.start_time, update.end_time);
@@ -276,4 +294,74 @@ export async function deleteEvent(ownerId: string, id: string) {
     .eq("id", eventId)
     .eq("owner_id", ownerId);
   if (error) throwDatabaseError(error);
+}
+
+// ───────────── 공개 조회(비회원 포함) ─────────────
+// SPEC 1장 [확정] "일정은 기본적으로 모두가 볼 수 있다". is_public=true인 일정만, 활성 계정의 것만 보여 줍니다.
+// 비공개·없는 일정·비활성 계정의 일정은 404입니다. 공개 열만 읽고, owner_id는 주인 확인에만 쓰고 응답에 넣지 않습니다.
+const publicEventColumns = "id,title,event_date,start_time,end_time,status,category_id";
+
+async function requireActiveOwner(ownerId: string, notFoundMessage = "사용자를 찾을 수 없습니다.") {
+  const { data, error } = await getSupabase()
+    .from("profiles")
+    .select("id")
+    .eq("id", ownerId)
+    .eq("is_active", true)
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data) throw new HttpError(404, notFoundMessage);
+}
+
+/** 일정에 붙은 카테고리의 이름·색만 읽습니다(같은 주인의 카테고리만). */
+async function publicCategories(ownerId: string, ids: (number | null)[]) {
+  const unique = [...new Set(ids.filter((id): id is number => id !== null))];
+  const map = new Map<number, PublicCategory>();
+  if (!unique.length) return map;
+  const { data, error } = await getSupabase()
+    .from("categories")
+    .select("id,name,color")
+    .eq("owner_id", ownerId)
+    .in("id", unique);
+  if (error) throwDatabaseError(error);
+  for (const row of data ?? []) map.set(row.id, { name: row.name, color: row.color });
+  return map;
+}
+
+export async function listPublicEvents(query: Record<string, unknown>) {
+  if (query.owner === undefined) throw new HttpError(400, "'owner' is required");
+  const ownerId = uuid(String(query.owner));
+  const { from, to } = dateRange(query);
+  await requireActiveOwner(ownerId);
+  const { data, error } = await getSupabase()
+    .from("events")
+    .select(publicEventColumns)
+    .eq("owner_id", ownerId)
+    .eq("is_public", true)
+    .gte("event_date", from)
+    .lte("event_date", to)
+    .order("event_date", { ascending: true })
+    .order("start_time", { ascending: true });
+  if (error) throwDatabaseError(error);
+  const rows = data ?? [];
+  const categories = await publicCategories(ownerId, rows.map((row) => row.category_id));
+  return rows.map((row) =>
+    publicEventResponse(row, row.category_id === null ? null : categories.get(row.category_id) ?? null),
+  );
+}
+
+export async function getPublicEvent(id: string) {
+  const { data, error } = await getSupabase()
+    .from("events")
+    .select(`${publicEventColumns},owner_id`)
+    .eq("id", numericId(id))
+    .eq("is_public", true)
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data) throw new HttpError(404, "일정을 찾을 수 없습니다.");
+  await requireActiveOwner(data.owner_id, "일정을 찾을 수 없습니다.");
+  const categories = await publicCategories(data.owner_id, [data.category_id]);
+  return publicEventResponse(
+    data,
+    data.category_id === null ? null : categories.get(data.category_id) ?? null,
+  );
 }

@@ -104,6 +104,9 @@ create table if not exists public.events (
   created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
   constraint trpg_event_time check (end_time is null or end_time <> start_time)
 );
+-- 일정 공개 여부(SPEC 1장: 일정은 기본적으로 모두가 볼 수 있다). 이미 만든 events에도 추가되도록 따로 둡니다.
+-- 일괄·반복 등록·조율 확정 RPC는 이 열을 넣지 않으므로 기본값(공개)이 들어갑니다.
+alter table public.events add column if not exists is_public boolean not null default true;
 
 -- 기록: 세션이 삭제되면 함께 삭제하고, 일정이 삭제되면 연결만 끊습니다.
 create table if not exists public.records (

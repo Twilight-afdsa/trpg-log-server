@@ -145,6 +145,56 @@ test("활성 상태 변경은 isActive가 true/false가 아니면 400이다", as
     await expect(users.setUserActive(actor.id, body)).rejects.toMatchObject({ statusCode: 400 });
   expect(client.rpc).not.toHaveBeenCalled();
 });
+test("프로필 수정은 F20 확장 항목을 검증해 저장하고 role·is_active는 계속 무시한다", async () => {
+  query.single.mockResolvedValue({
+    data: { id: actor.id, name: "n", user_type: "user", is_active: true, platforms: ["디스코드", "코코포리아"] },
+    error: null,
+  });
+  await users.updateProfile(actor.id, {
+    mainRule: " CoC 7판 ",
+    playRole: "gm",
+    platforms: [" 디스코드 ", "코코포리아", "", "디스코드"],
+    bio: "안녕하세요",
+    isPublic: true,
+    role: "admin",
+    userType: "admin",
+    is_active: false,
+    isActive: false,
+  });
+  expect(query.update).toHaveBeenCalledWith({
+    main_rule: "CoC 7판",
+    play_role: "gm",
+    platforms: ["디스코드", "코코포리아"],
+    bio: "안녕하세요",
+    is_public: true,
+  });
+});
+test.each([
+  [{ playRole: "both-ish" }],
+  [{ platforms: "디스코드" }],
+  [{ platforms: [1] }],
+  [{ platforms: Array.from({ length: 11 }, (_, i) => `p${i}`) }],
+  [{ bio: "가".repeat(2001) }],
+  [{ isPublic: "true" }],
+  [{ mainRule: 7 }],
+])("프로필 확장 항목이 잘못되면 400이고 DB를 바꾸지 않는다: %j", async (body) => {
+  await expect(users.updateProfile(actor.id, body)).rejects.toMatchObject({ statusCode: 400 });
+  expect(query.update).not.toHaveBeenCalled();
+});
+test("관리자 사용자 목록은 비활성 계정도 포함하고 isActive로 구분한다", async () => {
+  const list = { ...query, order: jest.fn() };
+  client.from.mockReturnValueOnce(list);
+  list.order.mockResolvedValue({
+    data: [
+      { id: "a", name: "활성", user_type: "admin", is_active: true },
+      { id: "b", name: "비활성", user_type: "user", is_active: false },
+    ],
+    error: null,
+  });
+  const result = await users.getAllUsers();
+  expect(list.eq).not.toHaveBeenCalled();
+  expect(result.map((u) => [u.id, u.isActive])).toEqual([["a", true], ["b", false]]);
+});
 test("마지막 관리자 변경은 409를 반환한다", async () => {
   client.rpc.mockResolvedValueOnce({
     data: null,
