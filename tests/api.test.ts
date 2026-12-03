@@ -178,15 +178,33 @@ test("프로필 수정은 검증한 사용자로 서비스를 호출한다", asy
     name: "이름",
   });
 });
-test("다른 사용자 프로필 조회는 로그인이 필요하고, 검증한 경로의 id로 서비스를 호출한다", async () => {
+test("공개 프로필은 비회원도 조회하고, 로그인했다면 본인 판단용으로 조회자 ID를 넘긴다", async () => {
   const other = "22222222-2222-4222-8222-222222222222";
-  expect((await request(app).get(`/api/profiles/${other}`)).status).toBe(401);
-  expect(getSupabase).not.toHaveBeenCalled();
-  jest.mocked(users.getPublicProfile).mockResolvedValue({ id: other, name: "친구", avatar: "" });
-  const result = await request(app).get(`/api/profiles/${other}`).set("Authorization", "Bearer token");
-  expect(result.status).toBe(200);
-  expect(result.body).toEqual({ success: true, data: { user: { id: other, name: "친구", avatar: "" } } });
-  expect(users.getPublicProfile).toHaveBeenCalledWith(other);
+  const card = { id: other, name: "친구", avatar: "", mainRule: "CoC", playRole: "gm" as const, platforms: [], bio: "" };
+  jest.mocked(users.getPublicProfile).mockResolvedValue(card);
+  const guest = await request(app).get(`/api/profiles/${other}`);
+  expect(guest.status).toBe(200);
+  expect(guest.headers["cache-control"]).toBe("no-store");
+  expect(guest.body).toEqual({ success: true, data: { user: card } });
+  expect(users.getPublicProfile).toHaveBeenLastCalledWith(other, undefined);
+  expect(client.auth.getUser).not.toHaveBeenCalled();
+
+  await request(app).get(`/api/profiles/${profile.id}`).set("Authorization", "Bearer token");
+  expect(users.getPublicProfile).toHaveBeenLastCalledWith(profile.id, profile.id);
+
+  jest.mocked(users.getPublicProfile).mockRejectedValue(new HttpError(404, "사용자를 찾을 수 없습니다."));
+  const hidden = await request(app).get(`/api/profiles/${other}`);
+  expect(hidden.status).toBe(404);
+  expect(hidden.body).toMatchObject({ success: false, error: { message: "사용자를 찾을 수 없습니다." } });
+});
+test("공개 프로필 조회는 IP당 1분에 60번을 넘으면 429다", async () => {
+  const other = "22222222-2222-4222-8222-222222222222";
+  jest.mocked(users.getPublicProfile).mockResolvedValue({
+    id: other, name: "친구", avatar: "", mainRule: "", playRole: "both", platforms: [], bio: "",
+  });
+  for (let i = 0; i < 60; i += 1)
+    expect((await request(app).get(`/api/profiles/${other}`)).status).toBe(200);
+  expect((await request(app).get(`/api/profiles/${other}`)).status).toBe(429);
 });
 test("비활성 계정은 프로필 조회·수정·관리자 API 모두 403이고 서비스를 호출하지 않는다", async () => {
   profileQuery.maybeSingle.mockResolvedValue({

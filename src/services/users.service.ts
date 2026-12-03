@@ -48,17 +48,27 @@ export async function deactivateAccount(id: string) {
   if (error) throwDatabaseError(error);
 }
 
-// 다른 사용자의 프로필은 공개해도 되는 열(id·이름·이미지)만 읽고 돌려줍니다. 비활성 계정은 404입니다.
-export async function getPublicProfile(id: string) {
-  const { data, error } = await getSupabase()
-    .from("profiles")
-    .select("id,name,avatar")
-    .eq("id", uuid(id))
-    .eq("is_active", true)
-    .maybeSingle();
+// 공개 프로필(SPEC F6·F20). 비회원도 조회합니다.
+// 공개 계정(is_public=true, 활성)만 돌려주고, 비공개·비활성·없는 계정은 404입니다. 단 본인은 비공개여도 봅니다.
+// email·user_type·is_active·provider 같은 비공개 열은 아예 읽지 않습니다.
+const publicProfileColumns = "id,name,avatar,main_rule,play_role,platforms,bio";
+export async function getPublicProfile(id: string, viewerId?: string) {
+  const userId = uuid(id);
+  let request = getSupabase().from("profiles").select(publicProfileColumns).eq("id", userId);
+  // 본인이 아니면 공개·활성 계정만 찾습니다. (본인은 isAuthenticated를 통과했으므로 활성 계정입니다)
+  if (viewerId !== userId) request = request.eq("is_public", true).eq("is_active", true);
+  const { data, error } = await request.maybeSingle();
   if (error) throwDatabaseError(error);
   if (!data) throw new HttpError(404, "사용자를 찾을 수 없습니다.");
-  return { id: data.id, name: data.name, avatar: data.avatar };
+  return {
+    id: data.id,
+    name: data.name,
+    avatar: data.avatar,
+    mainRule: data.main_rule,
+    playRole: data.play_role,
+    platforms: data.platforms,
+    bio: data.bio,
+  };
 }
 
 /**

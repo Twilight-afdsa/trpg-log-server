@@ -29,5 +29,5 @@ export const changeActive = asyncHandler(async (req, res) => {
   });
 });
 export const publicProfile = asyncHandler(async (req, res) => {
-  res.json({ success: true, data: { user: await service.getPublicProfile(req.params.id) } });
+  res.json({ success: true, data: { user: await service.getPublicProfile(req.params.id, req.auth?.id) } });
 });
