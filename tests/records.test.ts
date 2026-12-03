@@ -2,9 +2,12 @@ jest.mock("../src/config/supabase", () => ({
   ...jest.requireActual("../src/config/supabase"),
   getSupabase: jest.fn(),
 }));
+import request from "supertest";
+import createApp from "../src/app";
 import { getSupabase } from "../src/config/supabase";
+import { resetRateLimits } from "../src/middleware/rateLimit.middleware";
 import * as records from "../src/services/records.service";
-import { verifyPassword } from "../src/utils/password";
+import { hashPassword, verifyPassword } from "../src/utils/password";
 import { createSupabaseMock, ok } from "./helpers/supabase-mock";
 
 const ownerId = "11111111-1111-4111-8111-111111111111";
@@ -25,6 +28,7 @@ const recordRow = (patch: Record<string, unknown> = {}) => ({
 const tables = () => mock.state.calls.map((c) => c.table);
 beforeEach(() => {
   mock.reset();
+  resetRateLimits();
   jest
     .mocked(getSupabase)
     .mockReturnValue(mock.client as unknown as ReturnType<typeof getSupabase>);
@@ -179,4 +183,113 @@ test("세션·일정 연결을 모두 해제하는 수정은 400이다", async (
     records.updateRecord(ownerId, "7", { sessionId: null }),
   ).rejects.toMatchObject({ statusCode: 400 });
   expect(namesOf(0)).not.toContain("update");
+});
+
+// ───────────── 공개 열람·비밀번호 해제 ─────────────
+const app = createApp();
+const publicRow = (patch: Record<string, unknown> = {}) => {
+  const { owner_id: _owner, password_hash: _hash, ...row } = recordRow({ visibility: "public", ...patch });
+  return row;
+};
+const leaks = /owner|password|scrypt/i;
+
+test("공개 목록은 public·protected만 조회하고 password_hash·owner_id 열을 읽지 않는다", async () => {
+  mock.state.results = [ok([publicRow(), publicRow({ id: 8, visibility: "protected", body: "비밀 본문" })])];
+  const result = await records.listPublicRecords({ session: "1" });
+  expect(opsOf(0, "select")[0][0]).not.toMatch(/owner_id|password_hash|\*/);
+  expect(opsOf(0, "in")).toEqual([["visibility", ["public", "protected"]]]);
+  expect(opsOf(0, "eq")).toEqual([["session_id", 1]]);
+  expect(result[0]).toMatchObject({ id: 7, locked: false, body: "1회차 기록" });
+  expect(result[1]).toEqual(expect.objectContaining({ id: 8, locked: true }));
+  expect(result[1]).not.toHaveProperty("body");
+  expect(JSON.stringify(result)).not.toMatch(leaks);
+  expect(JSON.stringify(result)).not.toContain("비밀 본문");
+  // 세션 종료 여부를 보지 않으므로 세션 테이블을 조회하지 않습니다.
+  expect(tables()).toEqual(["records"]);
+});
+
+test("공개 목록 검색은 public 글 본문에서만 한다(보호글 본문이 검색으로 드러나지 않음)", async () => {
+  mock.state.results = [ok([])];
+  await records.listPublicRecords({ q: "보스" });
+  expect(opsOf(0, "eq")).toEqual([["visibility", "public"]]);
+});
+
+test("private 글(또는 없는 글)은 공개 상세·해제에서 404다", async () => {
+  mock.state.results = [ok(null)];
+  await expect(records.getPublicRecord("7")).rejects.toMatchObject({ statusCode: 404 });
+  expect(opsOf(0, "in")).toEqual([["visibility", ["public", "protected"]]]);
+  mock.reset();
+  mock.state.results = [ok(null)];
+  await expect(records.unlockRecord("7", { password: "secret1" })).rejects.toMatchObject({
+    statusCode: 404,
+  });
+  expect(mock.state.calls).toHaveLength(1);
+});
+
+test("protected 공개 상세는 본문 없이 locked:true만 준다", async () => {
+  mock.state.results = [ok(publicRow({ visibility: "protected", body: "비밀 본문" }))];
+  const result = await records.getPublicRecord("7");
+  expect(result).toEqual({
+    id: 7, sessionId: 1, eventId: null, visibility: "protected", createdAt: "", updatedAt: "", locked: true,
+  });
+});
+
+test("비밀번호가 틀리면 403, 맞으면 그 글의 본문을 준다", async () => {
+  const hash = await hashPassword("secret1");
+  const locked = publicRow({ visibility: "protected", body: "비밀 본문" });
+  mock.state.results = [ok(locked), ok({ password_hash: hash })];
+  await expect(records.unlockRecord("7", { password: "wrong" })).rejects.toMatchObject({
+    statusCode: 403,
+  });
+  mock.reset();
+  mock.state.results = [ok(locked), ok({ password_hash: hash })];
+  const result = await records.unlockRecord("7", { password: "secret1" });
+  expect(result).toMatchObject({ id: 7, locked: false, body: "비밀 본문" });
+  expect(opsOf(1, "eq")).toEqual([["id", 7], ["visibility", "protected"]]);
+  expect(JSON.stringify(result)).not.toMatch(leaks);
+});
+
+test("해제 요청에 password가 없으면 400이고 DB를 호출하지 않는다", async () => {
+  await expect(records.unlockRecord("7", {})).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
+});
+
+test("비회원(Authorization 없음)도 공개 목록·상세·해제를 쓸 수 있다", async () => {
+  // mock.client에는 auth가 없으므로, 인증을 시도했다면 오류가 났을 것입니다.
+  mock.state.results = [ok([publicRow()])];
+  const listed = await request(app).get("/api/records/public?session=1");
+  expect(listed.status).toBe(200);
+  expect(listed.headers["cache-control"]).toBe("no-store");
+  expect(listed.body).toEqual({ success: true, data: [expect.objectContaining({ id: 7, body: "1회차 기록" })] });
+
+  mock.state.results = [ok(null)];
+  const hidden = await request(app).get("/api/records/public/7");
+  expect(hidden.status).toBe(404);
+  expect(hidden.body).toMatchObject({ success: false, error: { message: "기록을 찾을 수 없습니다." } });
+
+  const hash = await hashPassword("secret1");
+  mock.state.results = [ok(publicRow({ visibility: "protected" })), ok({ password_hash: hash })];
+  const wrong = await request(app).post("/api/records/7/unlock").send({ password: "nope" });
+  expect(wrong.status).toBe(403);
+
+  mock.state.results = [ok(publicRow({ visibility: "protected" })), ok({ password_hash: hash })];
+  const unlocked = await request(app).post("/api/records/7/unlock").send({ password: "secret1" });
+  expect(unlocked.status).toBe(200);
+  expect(unlocked.body.data).toMatchObject({ locked: false, body: "1회차 기록" });
+  expect(JSON.stringify(unlocked.body)).not.toMatch(leaks);
+});
+
+test("비밀번호 해제는 IP당 1분에 20번을 넘으면 429다", async () => {
+  for (let i = 0; i < 20; i += 1) {
+    const result = await request(app).post("/api/records/7/unlock").send({});
+    expect(result.status).toBe(400);
+  }
+  const blocked = await request(app).post("/api/records/7/unlock").send({});
+  expect(blocked.status).toBe(429);
+  expect(blocked.headers["retry-after"]).toBeDefined();
+});
+
+test("본인 기록 관리 주소는 여전히 로그인이 필요하다", async () => {
+  expect((await request(app).get("/api/records")).status).toBe(401);
+  expect((await request(app).get("/api/records/7")).status).toBe(401);
 });

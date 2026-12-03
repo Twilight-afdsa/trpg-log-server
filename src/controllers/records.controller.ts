@@ -30,3 +30,14 @@ export const remove = asyncHandler(async (req, res) => {
   await service.deleteRecord(req.auth!.id, req.params.id);
   res.status(204).send();
 });
+
+// 공개 열람·비밀번호 해제는 로그인하지 않아도 됩니다. 주인 ID를 쓰지 않습니다.
+export const listPublic = asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await service.listPublicRecords(req.query) });
+});
+export const getPublic = asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await service.getPublicRecord(req.params.id) });
+});
+export const unlock = asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await service.unlockRecord(req.params.id, req.body) });
+});

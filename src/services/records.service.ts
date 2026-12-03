@@ -1,9 +1,9 @@
 import { getSupabase, throwDatabaseError } from "../config/supabase";
-import { recordResponse } from "../models/record.model";
+import { publicRecordResponse, recordResponse } from "../models/record.model";
 import type { RecordInsert, RecordRow } from "../types/database.types";
 import HttpError from "../utils/httpError";
 import { enumField, numericId, objectBody, optionalId, textField } from "../utils/input";
-import { hashPassword } from "../utils/password";
+import { hashPassword, verifyPassword } from "../utils/password";
 import { searchFilter } from "../utils/search";
 import { requireOwned, requireOwnedRefs } from "./ownership.service";
 
@@ -123,4 +123,67 @@ export async function deleteRecord(ownerId: string, id: string) {
     .eq("id", recordId)
     .eq("owner_id", ownerId);
   if (error) throwDatabaseError(error);
+}
+
+// ───────────── 공개 열람(비회원 포함) ─────────────
+// private 글은 목록·상세 어디에도 나오지 않습니다(없는 글과 같은 404).
+// 세션 종료 여부와 상관없이 열람할 수 있습니다(세션 상태를 조회하지 않음).
+// 공개 조회에서는 password_hash·owner_id 열을 아예 읽지 않습니다.
+const publicColumns = "id,session_id,event_id,body,visibility,created_at,updated_at";
+const viewable = ["public", "protected"] as const;
+const PUBLIC_LIST_LIMIT = 100;
+
+export async function listPublicRecords(query: Record<string, unknown>) {
+  const sessionId = optionalId(query.session, "session");
+  const eventId = optionalId(query.event, "event");
+  const q = query.q === undefined ? "" : textField(query.q, "q", false, 100);
+  let request = getSupabase()
+    .from("records")
+    .select(publicColumns)
+    .in("visibility", [...viewable]);
+  if (sessionId) request = request.eq("session_id", sessionId);
+  if (eventId) request = request.eq("event_id", eventId);
+  // 보호글 본문이 검색어로 드러나지 않도록, 검색은 public 글 본문에서만 합니다.
+  if (q) request = request.eq("visibility", "public").or(searchFilter(["body"], q));
+  const { data, error } = await request
+    .order("created_at", { ascending: true })
+    .limit(PUBLIC_LIST_LIMIT);
+  if (error) throwDatabaseError(error);
+  return (data ?? []).map((row) => publicRecordResponse(row));
+}
+
+async function findViewableRecord(id: string) {
+  const { data, error } = await getSupabase()
+    .from("records")
+    .select(publicColumns)
+    .eq("id", numericId(id))
+    .in("visibility", [...viewable])
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data) throw new HttpError(404, "기록을 찾을 수 없습니다.");
+  return data;
+}
+
+export async function getPublicRecord(id: string) {
+  return publicRecordResponse(await findViewableRecord(id));
+}
+
+/** 보호글 비밀번호 해제: 맞으면 본문을 돌려주고, 틀리면 403입니다. public 글은 그대로 돌려줍니다. */
+export async function unlockRecord(id: string, body: unknown) {
+  const input = objectBody(body);
+  if (typeof input.password !== "string" || !input.password || input.password.length > 100)
+    throw new HttpError(400, "'password' is required");
+  const record = await findViewableRecord(id);
+  if (record.visibility !== "protected") return publicRecordResponse(record);
+  // 비밀번호 해시는 비교할 때만 따로 읽고, 응답에는 넣지 않습니다.
+  const { data, error } = await getSupabase()
+    .from("records")
+    .select("password_hash")
+    .eq("id", record.id)
+    .eq("visibility", "protected")
+    .maybeSingle();
+  if (error) throwDatabaseError(error);
+  if (!data?.password_hash || !(await verifyPassword(input.password, data.password_hash)))
+    throw new HttpError(403, "비밀번호가 올바르지 않습니다.");
+  return publicRecordResponse(record, true);
 }
