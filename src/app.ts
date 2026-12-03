@@ -5,6 +5,7 @@ import categoriesRouter from "./routes/categories.routes";
 import sessionsRouter from "./routes/sessions.routes";
 import eventsRouter from "./routes/events.routes";
 import pollsRouter from "./routes/polls.routes";
+import recordsRouter from "./routes/records.routes";
 import sharedRouter from "./routes/shared.routes";
 import createAuthRouter from "./routes/auth.routes";
 import notFound from "./middleware/notFound.middleware";
@@ -37,6 +38,7 @@ export default function createApp(): Express {
   app.use("/api/sessions", sessionsRouter);
   app.use("/api/events", eventsRouter);
   app.use("/api/polls", pollsRouter);
+  app.use("/api/records", recordsRouter);
   app.use("/api/shared", sharedRouter);
   app.use(notFound);
   app.use(errorHandler);

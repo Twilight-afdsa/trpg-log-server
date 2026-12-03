@@ -33,17 +33,19 @@ export async function requireOwned<T extends OwnedTable>(
 }
 
 /**
- * 일정·세션·조율에 연결하려는 세션·카테고리가 본인 것인지 확인합니다.
+ * 일정·세션·조율·기록에 연결하려는 세션·카테고리·일정이 본인 것인지 확인합니다.
  * undefined(변경 없음)와 null(연결 해제)은 검사하지 않습니다.
  */
 export async function requireOwnedRefs(
   ownerId: string,
-  refs: { sessionId?: number | null; categoryId?: number | null },
+  refs: { sessionId?: number | null; categoryId?: number | null; eventId?: number | null },
 ): Promise<void> {
   const checks: Promise<unknown>[] = [];
   if (refs.sessionId != null)
     checks.push(requireOwned("sessions", refs.sessionId, ownerId));
   if (refs.categoryId != null)
     checks.push(requireOwned("categories", refs.categoryId, ownerId));
+  if (refs.eventId != null)
+    checks.push(requireOwned("events", refs.eventId, ownerId));
   await Promise.all(checks);
 }

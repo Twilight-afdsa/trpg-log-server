@@ -221,6 +221,11 @@ const ownerRoutes: [string, string][] = [
   ["patch", "/api/polls/1"],
   ["delete", "/api/polls/1"],
   ["post", "/api/polls/1/confirm"],
+  ["get", "/api/records"],
+  ["get", "/api/records/1"],
+  ["post", "/api/records"],
+  ["patch", "/api/records/1"],
+  ["delete", "/api/records/1"],
 ];
 test.each(ownerRoutes)("비로그인 %s %s 요청은 401이고 DB를 호출하지 않는다", async (method, url) => {
   const result = await request(app)[method as "get"](url);
