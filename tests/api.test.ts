@@ -63,6 +63,7 @@ beforeEach(() => {
 const adminRoutes: [string, string][] = [
   ["get", "/api/users/all"],
   ["put", `/api/users/${profile.id}/type`],
+  ["put", `/api/users/${profile.id}/active`],
 ];
 test.each(adminRoutes)("비로그인 %s %s 요청은 401", async (method, url) => {
   const result = await request(app)[method as "get"](url);
@@ -176,6 +177,47 @@ test("프로필 수정은 검증한 사용자로 서비스를 호출한다", asy
   expect(users.updateProfile).toHaveBeenCalledWith(profile.id, {
     name: "이름",
   });
+});
+test("다른 사용자 프로필 조회는 로그인이 필요하고, 검증한 경로의 id로 서비스를 호출한다", async () => {
+  const other = "22222222-2222-4222-8222-222222222222";
+  expect((await request(app).get(`/api/profiles/${other}`)).status).toBe(401);
+  expect(getSupabase).not.toHaveBeenCalled();
+  jest.mocked(users.getPublicProfile).mockResolvedValue({ id: other, name: "친구", avatar: "" });
+  const result = await request(app).get(`/api/profiles/${other}`).set("Authorization", "Bearer token");
+  expect(result.status).toBe(200);
+  expect(result.body).toEqual({ success: true, data: { user: { id: other, name: "친구", avatar: "" } } });
+  expect(users.getPublicProfile).toHaveBeenCalledWith(other);
+});
+test("비활성 계정은 프로필 조회·수정·관리자 API 모두 403이고 서비스를 호출하지 않는다", async () => {
+  profileQuery.maybeSingle.mockResolvedValue({
+    data: { ...profile, user_type: "admin", is_active: false },
+    error: null,
+  });
+  const calls: [string, string][] = [
+    ["get", `/api/profiles/${profile.id}`],
+    ["put", "/api/users/profile"],
+    ["put", `/api/users/${profile.id}/active`],
+  ];
+  for (const [method, url] of calls) {
+    const result = await request(app)[method as "get"](url).set("Authorization", "Bearer token");
+    expect(result.status).toBe(403);
+    expect(result.body).toMatchObject({ error: { message: "비활성화된 계정입니다." } });
+  }
+  expect(users.getPublicProfile).not.toHaveBeenCalled();
+  expect(users.updateProfile).not.toHaveBeenCalled();
+  expect(users.setUserActive).not.toHaveBeenCalled();
+});
+test("관리자의 활성 상태 변경에서 마지막 관리자 409가 그대로 응답된다", async () => {
+  profileQuery.maybeSingle.mockResolvedValue({ data: { ...profile, user_type: "admin" }, error: null });
+  jest
+    .mocked(users.setUserActive)
+    .mockRejectedValue(new HttpError(409, "마지막 관리자의 권한을 해제하거나 계정을 비활성화할 수 없습니다."));
+  const result = await request(app)
+    .put(`/api/users/${profile.id}/active`)
+    .set("Authorization", "Bearer admin-token")
+    .send({ isActive: false });
+  expect(result.status).toBe(409);
+  expect(users.setUserActive).toHaveBeenCalledWith(profile.id, { isActive: false });
 });
 test("CORS는 허용한 클라이언트의 Authorization 사전 요청을 허용한다", async () => {
   const response = await request(app)

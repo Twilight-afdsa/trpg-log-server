@@ -22,3 +22,12 @@ export const deactivate = asyncHandler(async (req, res) => {
   await service.deactivateAccount(req.auth!.id);
   res.json({ success: true, message: "계정을 비활성화했습니다." });
 });
+export const changeActive = asyncHandler(async (req, res) => {
+  res.json({
+    success: true,
+    data: { user: await service.setUserActive(req.params.userId, req.body) },
+  });
+});
+export const publicProfile = asyncHandler(async (req, res) => {
+  res.json({ success: true, data: { user: await service.getPublicProfile(req.params.id) } });
+});

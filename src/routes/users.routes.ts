@@ -8,4 +8,5 @@ router.put("/profile", controller.updateProfile);
 router.delete("/account", controller.deactivate);
 router.get("/all", requireAdmin, controller.list);
 router.put("/:userId/type", requireAdmin, controller.changeType);
+router.put("/:userId/active", requireAdmin, controller.changeActive);
 export default router;

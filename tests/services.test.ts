@@ -51,6 +51,80 @@ test("프로필 수정으로 역할·활성 상태를 변경할 수 없다", asy
   });
   expect(query.update).toHaveBeenCalledWith({ name: "변경" });
 });
+test("프로필 수정은 role·isActive·is_active 본문을 무시하고 이름·이미지만 바꾼다", async () => {
+  query.single.mockResolvedValue({
+    data: { id: actor.id, name: "새 이름", avatar: "https://img.test/a.png", user_type: "user", is_active: true },
+    error: null,
+  });
+  const result = await users.updateProfile(actor.id, {
+    name: "새 이름",
+    avatar: "https://img.test/a.png",
+    role: "admin",
+    userType: "admin",
+    isActive: false,
+    is_active: false,
+  });
+  expect(query.update).toHaveBeenCalledWith({ name: "새 이름", avatar: "https://img.test/a.png" });
+  expect(query.eq).toHaveBeenCalledWith("id", actor.id);
+  expect(result).toMatchObject({ userType: "user", isActive: true });
+});
+test("role만 보낸 프로필 수정은 400이고 DB를 바꾸지 않는다", async () => {
+  await expect(users.updateProfile(actor.id, { role: "admin", is_active: false })).rejects.toMatchObject({
+    statusCode: 400,
+  });
+  expect(query.update).not.toHaveBeenCalled();
+});
+test("다른 사용자 프로필은 id·이름·이미지 열만 읽고 돌려주며, 없거나 비활성이면 404다", async () => {
+  query.maybeSingle.mockResolvedValueOnce({
+    data: { id: actor.id, name: "실제 사용자", avatar: "a.png", email: "leak@example.test" },
+    error: null,
+  });
+  await expect(users.getPublicProfile(actor.id)).resolves.toEqual({
+    id: actor.id,
+    name: "실제 사용자",
+    avatar: "a.png",
+  });
+  expect(query.select).toHaveBeenCalledWith("id,name,avatar");
+  expect(query.eq).toHaveBeenCalledWith("is_active", true);
+  query.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+  await expect(users.getPublicProfile(actor.id)).rejects.toMatchObject({ statusCode: 404 });
+  await expect(users.getPublicProfile("not-a-uuid")).rejects.toMatchObject({ statusCode: 400 });
+});
+test("계정 비활성화는 RPC로 처리하고, 마지막 활성 관리자면 409이며 프로필을 다시 읽지 않는다", async () => {
+  client.rpc.mockResolvedValueOnce({ data: null, error: { message: "LAST_ADMIN", code: "P0001" } });
+  await expect(users.setUserActive(actor.id, { isActive: false })).rejects.toMatchObject({
+    statusCode: 409,
+  });
+  expect(client.rpc).toHaveBeenCalledWith("deactivate_foodmap_account", { p_user_id: actor.id });
+  expect(client.from).not.toHaveBeenCalled();
+
+  client.rpc.mockResolvedValueOnce({ data: null, error: null });
+  query.maybeSingle.mockResolvedValueOnce({
+    data: { id: actor.id, name: "n", user_type: "user", is_active: false },
+    error: null,
+  });
+  await expect(users.setUserActive(actor.id, { isActive: false })).resolves.toMatchObject({
+    isActive: false,
+  });
+  expect(query.update).not.toHaveBeenCalled();
+});
+test("계정 재활성화는 is_active만 true로 바꾼다", async () => {
+  query.maybeSingle.mockResolvedValueOnce({
+    data: { id: actor.id, name: "n", user_type: "user", is_active: true },
+    error: null,
+  });
+  await expect(users.setUserActive(actor.id, { isActive: true, userType: "admin" })).resolves.toMatchObject({
+    isActive: true,
+    userType: "user",
+  });
+  expect(query.update).toHaveBeenCalledWith({ is_active: true });
+  expect(client.rpc).not.toHaveBeenCalled();
+});
+test("활성 상태 변경은 isActive가 true/false가 아니면 400이다", async () => {
+  for (const body of [{}, { isActive: "false" }, { isActive: 0 }])
+    await expect(users.setUserActive(actor.id, body)).rejects.toMatchObject({ statusCode: 400 });
+  expect(client.rpc).not.toHaveBeenCalled();
+});
 test("마지막 관리자 변경은 409를 반환한다", async () => {
   client.rpc.mockResolvedValueOnce({
     data: null,

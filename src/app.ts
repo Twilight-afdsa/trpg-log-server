@@ -1,6 +1,7 @@
 import express, { type Express } from "express";
 import cors from "cors";
 import usersRouter from "./routes/users.routes";
+import profilesRouter from "./routes/profiles.routes";
 import categoriesRouter from "./routes/categories.routes";
 import sessionsRouter from "./routes/sessions.routes";
 import eventsRouter from "./routes/events.routes";
@@ -34,6 +35,7 @@ export default function createApp(): Express {
   });
   app.use("/api/auth", createAuthRouter());
   app.use("/api/users", usersRouter);
+  app.use("/api/profiles", profilesRouter);
   app.use("/api/categories", categoriesRouter);
   app.use("/api/sessions", sessionsRouter);
   app.use("/api/events", eventsRouter);
