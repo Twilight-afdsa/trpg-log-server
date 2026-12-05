@@ -11,6 +11,7 @@ import sharedRouter from "./routes/shared.routes";
 import createAuthRouter from "./routes/auth.routes";
 import notFound from "./middleware/notFound.middleware";
 import errorHandler from "./middleware/error.middleware";
+import robotsTag from "./middleware/robots.middleware";
 
 export default function createApp(): Express {
   const app = express();
@@ -22,6 +23,8 @@ export default function createApp(): Express {
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean);
+  // 검색·AI 수집 거부 헤더(CORS 앞: CORS 동작은 그대로이고 사전 요청 응답에도 헤더가 붙음)
+  app.use(robotsTag);
   app.use(
     cors({
       origin: origins,

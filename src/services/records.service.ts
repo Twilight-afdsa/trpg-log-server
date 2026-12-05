@@ -10,11 +10,11 @@ import { requireOwned, requireOwnedRefs } from "./ownership.service";
 const visibilities = ["public", "protected", "private"] as const;
 type Visibility = (typeof visibilities)[number];
 
-/** 보호글 비밀번호. 앞뒤 공백도 비밀번호의 일부로 보고 자르지 않습니다. */
+/** 보호글 비밀번호(1~100자). 공백만 있으면 거부하고, 앞뒤 공백도 비밀번호의 일부로 보고 자르지 않습니다. */
 function passwordField(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string" || !value.trim() || value.length < 4 || value.length > 100)
-    throw new HttpError(400, "'password'는 4~100자 문자열이어야 합니다.");
+  if (typeof value !== "string" || !value.trim() || value.length > 100)
+    throw new HttpError(400, "'password'는 공백만 아닌 1~100자 문자열이어야 합니다.");
   return value;
 }
 

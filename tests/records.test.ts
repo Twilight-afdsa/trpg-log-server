@@ -82,6 +82,36 @@ test("protected인데 password가 없으면 400이고 DB를 호출하지 않는�
   expect(mock.state.calls).toHaveLength(0);
 });
 
+test("보호글 비밀번호는 1자도 되고, 앞뒤 공백을 자르지 않는다", async () => {
+  for (const password of ["a", " a "]) {
+    mock.reset();
+    mock.state.results = [ok({ id: 1 }), ok(recordRow({ visibility: "protected", password_hash: "scrypt$aa$bb" }))];
+    await records.createRecord(ownerId, { sessionId: 1, body: "보호글", visibility: "protected", password });
+    const inserted = opsOf(1, "insert")[0][0] as { password_hash: string };
+    await expect(verifyPassword(password, inserted.password_hash)).resolves.toBe(true);
+  }
+  await expect(verifyPassword("a", (opsOf(1, "insert")[0][0] as { password_hash: string }).password_hash)).resolves.toBe(false);
+});
+
+test.each([
+  ["빈 문자열", ""],
+  ["공백만", "   "],
+  ["101자", "a".repeat(101)],
+  ["문자열 아님", 1234],
+])("보호글 비밀번호 오류(%s)는 DB 호출 없이 400이다", async (_name, password) => {
+  await expect(
+    records.createRecord(ownerId, { sessionId: 1, body: "보호글", visibility: "protected", password }),
+  ).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
+});
+
+test("보호글 비밀번호 100자는 저장한다", async () => {
+  mock.state.results = [ok({ id: 1 }), ok(recordRow({ visibility: "protected", password_hash: "scrypt$aa$bb" }))];
+  await expect(
+    records.createRecord(ownerId, { sessionId: 1, body: "보호글", visibility: "protected", password: "a".repeat(100) }),
+  ).resolves.toMatchObject({ visibility: "protected" });
+});
+
 test("public·private 기록에 password를 넣으면 400이다", async () => {
   await expect(
     records.createRecord(ownerId, { sessionId: 1, body: "공개", visibility: "public", password: "secret1" }),

@@ -237,6 +237,22 @@ test("관리자의 활성 상태 변경에서 마지막 관리자 409가 그대�
   expect(result.status).toBe(409);
   expect(users.setUserActive).toHaveBeenCalledWith(profile.id, { isActive: false });
 });
+test("모든 응답(성공·404·사전 요청)에 X-Robots-Tag가 붙고 본문 형식은 그대로다", async () => {
+  const expected = "noindex, nofollow, noai, noimageai";
+  const health = await request(app).get("/health");
+  expect(health.headers["x-robots-tag"]).toBe(expected);
+  expect(health.body).toEqual({ status: "ok" });
+  const missing = await request(app).get("/api/nothing-here");
+  expect(missing.status).toBe(404);
+  expect(missing.headers["x-robots-tag"]).toBe(expected);
+  expect(missing.body).toMatchObject({ error: { message: "Resource not found" } });
+  const preflight = await request(app)
+    .options("/api/users/all")
+    .set("Origin", "http://localhost:5173")
+    .set("Access-Control-Request-Method", "GET");
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers["x-robots-tag"]).toBe(expected);
+});
 test("CORS는 허용한 클라이언트의 Authorization 사전 요청을 허용한다", async () => {
   const response = await request(app)
     .options("/api/users/all")
