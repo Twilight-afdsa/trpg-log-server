@@ -73,7 +73,7 @@ test("상세는 날짜별 응답 현황·멤버·응답을 함께 돌려준다",
   mock.state.results = [
     ok(pollRow()),
     ok([{ id: 3, poll_id: 7, poll_date: "2027-01-02" }, { id: 4, poll_id: 7, poll_date: "2027-01-09" }]),
-    ok([{ id: 1, poll_id: 7, name: "A", user_id: null }, { id: 2, poll_id: 7, name: "B", user_id: "u" }]),
+    ok([{ id: 1, poll_id: 7, name: "A", user_id: null, memo: null }, { id: 2, poll_id: 7, name: "B", user_id: "u", memo: "늦게 합류" }]),
     ok([
       { member_id: 1, poll_date_id: 3, answer: "yes" },
       { member_id: 2, poll_date_id: 3, answer: "yes" },
@@ -85,7 +85,10 @@ test("상세는 날짜별 응답 현황·멤버·응답을 함께 돌려준다",
     { id: 3, date: "2027-01-02", yes: 2, maybe: 0, no: 0, noAnswer: 0, allYes: true },
     { id: 4, date: "2027-01-09", yes: 0, maybe: 1, no: 0, noAnswer: 1, allYes: false },
   ]);
-  expect(result.members).toEqual([{ id: 1, name: "A", claimed: false }, { id: 2, name: "B", claimed: true }]);
+  expect(result.members).toEqual([
+    { id: 1, name: "A", claimed: false, memo: null },
+    { id: 2, name: "B", claimed: true, memo: "늦게 합류" },
+  ]);
   expect(result.members[1]).not.toHaveProperty("userId");
   expect(result.responses).toHaveLength(3);
 });
@@ -111,9 +114,20 @@ test("남의 세션으로 조율을 만들면 404이고 RPC를 호출하지 않�
 });
 
 const base = { title: "t", dates: ["2027-01-02"], members: ["A"] };
+// 2027-01-01부터 하루씩 다른 날짜 count개
+const days = (count: number) =>
+  Array.from({ length: count }, (_, i) => new Date(Date.UTC(2027, 0, 1 + i)).toISOString().slice(0, 10));
+
+test("후보 날짜 93개(최대)는 통과해 create_poll을 호출한다", async () => {
+  mock.state.results = [ok([pollRow()])];
+  await polls.createPoll(ownerId, { ...base, dates: days(93) });
+  expect(mock.state.calls.map((c) => c.table)).toEqual(["rpc:create_poll"]);
+  expect((opsOf(0, "rpc")[0][0] as { p_dates: string[] }).p_dates).toHaveLength(93);
+});
+
 test.each([
   ["날짜 0개", () => polls.createPoll(ownerId, { ...base, dates: [] })],
-  ["날짜 32개", () => polls.createPoll(ownerId, { ...base, dates: Array.from({ length: 32 }, (_, i) => `2027-01-${String((i % 28) + 1).padStart(2, "0")}`) })],
+  ["날짜 94개", () => polls.createPoll(ownerId, { ...base, dates: days(94) })],
   ["없는 날짜", () => polls.createPoll(ownerId, { ...base, dates: ["2027-02-30"] })],
   ["중복 날짜", () => polls.createPoll(ownerId, { ...base, dates: ["2027-01-02", "2027-01-02"] })],
   ["멤버 0명", () => polls.createPoll(ownerId, { ...base, members: [] })],

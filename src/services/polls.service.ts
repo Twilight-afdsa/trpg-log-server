@@ -63,8 +63,9 @@ export async function createPoll(ownerId: string, body: unknown) {
   const input = objectBody(body);
   const title = textField(input.title, "title", true, 200);
   const sessionId = optionalId(input.sessionId, "sessionId") ?? null;
-  if (!Array.isArray(input.dates) || input.dates.length < 1 || input.dates.length > 31)
-    throw new HttpError(400, "dates는 1~31개의 날짜 배열이어야 합니다.");
+  // 후보 날짜는 최대 93개(약 3개월). schema.sql의 create_poll도 같은 한도로 검사합니다.
+  if (!Array.isArray(input.dates) || input.dates.length < 1 || input.dates.length > 93)
+    throw new HttpError(400, "dates는 1~93개의 날짜 배열이어야 합니다.");
   const dates = input.dates.map((date, i) => dateField(date, `dates[${i}]`, true));
   if (new Set(dates).size !== dates.length)
     throw new HttpError(400, "후보 날짜가 중복되었습니다.");

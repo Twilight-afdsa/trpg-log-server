@@ -543,6 +543,17 @@ test("조율 만들기는 조율·날짜·멤버를 함께 만들고 조율 행�
   assert.deepEqual(members.rows.map((r) => r.name), ["멤버A", "멤버B"]);
 });
 
+test("조율 만들기는 후보 날짜 93개(최대 약 3개월)까지 받는다", async () => {
+  const dates = Array.from({ length: 93 }, (_, i) => new Date(Date.UTC(2027, 0, 1 + i)).toISOString().slice(0, 10));
+  const { rows } = await db.query<{ id: number }>(
+    "select * from public.create_poll($1,'긴 조율',null,$2::date[],$3::text[])",
+    [userId, dates, ["멤버A"]],
+  );
+  assert.equal(rows.length, 1);
+  const saved = await db.query<{ n: number }>("select count(*)::int as n from public.poll_dates where poll_id=$1", [rows[0].id]);
+  assert.equal(saved.rows[0].n, 93);
+});
+
 test("조율 만들기는 중복·범위 오류와 중간 실패 시 아무것도 남기지 않는다", async () => {
   const bad: [string[], string[]][] = [
     [["2026-12-05"], ["멤버A", " 멤버A"]],
@@ -551,8 +562,8 @@ test("조율 만들기는 중복·범위 오류와 중간 실패 시 아무것�
     [["2026-12-05"], []],
     [["2026-12-05"], [" "]],
     [["2026-12-05"], ["가".repeat(41)]],
-    // 날짜 32개(2027-01-01 ~ 2027-02-01)
-    [Array.from({ length: 32 }, (_, i) => new Date(Date.UTC(2027, 0, 1 + i)).toISOString().slice(0, 10)), ["멤버A"]],
+    // 날짜 94개(2027-01-01부터 94일, 한도 93개 초과)
+    [Array.from({ length: 94 }, (_, i) => new Date(Date.UTC(2027, 0, 1 + i)).toISOString().slice(0, 10)), ["멤버A"]],
     [["2026-12-05"], Array.from({ length: 31 }, (_, i) => `멤버${i}`)],
   ];
   for (const [dates, members] of bad)
@@ -620,4 +631,25 @@ test("일정 공개 여부는 기본값이 공개(true)이고, 일괄·반복·�
     assert.ok(rows.length > 0);
     assert.ok(rows.every((row) => row.is_public === true));
   }
+});
+
+test("참여자 memo는 null·공백 제거 후 500자까지 허용하고, memo 열이 없던 기존 DB에도 재실행으로 추가된다", async () => {
+  const poll = await createPoll();
+  const memoOf = async () =>
+    (await one<{ memo: string | null }>("select memo from public.poll_members where id=$1", [poll.memberId])).memo;
+  assert.equal(await memoOf(), null);
+  await db.query("update public.poll_members set memo=$1 where id=$2", [` ${"가".repeat(500)} `, poll.memberId]);
+  assert.equal((await memoOf())?.trim().length, 500);
+  await assert.rejects(
+    db.query("update public.poll_members set memo=$1 where id=$2", ["가".repeat(501), poll.memberId]),
+    { code: "23514" },
+  );
+  // memo 열을 지운 상태(이전 스키마로 만든 DB)에서 schema.sql을 다시 실행하면 열과 CHECK가 다시 생깁니다.
+  await db.exec("alter table public.poll_members drop column memo");
+  await db.exec(schema);
+  assert.equal(await memoOf(), null);
+  await assert.rejects(
+    db.query("update public.poll_members set memo=$1 where id=$2", ["가".repeat(501), poll.memberId]),
+    { code: "23514" },
+  );
 });

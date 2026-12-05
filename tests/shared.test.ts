@@ -17,7 +17,8 @@ const pollRow = (status = "open") => ({
   id: 7, owner_id: ownerId, session_id: 3, title: "1월 조율", status, share_token: token,
   created_at: "", updated_at: "",
 });
-const member = (userId: string | null = null) => ({ id: 1, poll_id: 7, name: "A", user_id: userId, created_at: "" });
+const member = (userId: string | null = null, memo: string | null = null) =>
+  ({ id: 1, poll_id: 7, name: "A", user_id: userId, memo, created_at: "" });
 const body = { memberId: 1, answers: [{ pollDateId: 3, answer: "yes" }, { pollDateId: 4, answer: "maybe" }] };
 beforeEach(() => {
   mock.reset();
@@ -43,7 +44,7 @@ test("공유 조회 응답에는 owner_id·조율 id·세션 id·token·회원 I
   mock.state.results = [
     ok(pollRow()),
     ok([{ id: 3, poll_id: 7, poll_date: "2027-01-02" }, { id: 4, poll_id: 7, poll_date: "2027-01-09" }]),
-    ok([member(memberUserId), { ...member(), id: 2, name: "B" }]),
+    ok([member(memberUserId, "주말만 가능"), { ...member(), id: 2, name: "B" }]),
     ok([
       { member_id: 1, poll_date_id: 3, answer: "yes" },
       { member_id: 2, poll_date_id: 3, answer: "yes" },
@@ -52,7 +53,10 @@ test("공유 조회 응답에는 owner_id·조율 id·세션 id·token·회원 I
   const result = await shared.getSharedPoll(token.toUpperCase());
   expect(opsOf(0, "eq")).toEqual([["share_token", token]]);
   expect(result).toMatchObject({ title: "1월 조율", status: "open", allYesDates: ["2027-01-02"] });
-  expect(result.members).toEqual([{ id: 1, name: "A", claimed: true }, { id: 2, name: "B", claimed: false }]);
+  expect(result.members).toEqual([
+    { id: 1, name: "A", claimed: true, memo: "주말만 가능" },
+    { id: 2, name: "B", claimed: false, memo: null },
+  ]);
   expect(Object.keys(result).sort()).toEqual(["allYesDates", "dates", "members", "responses", "status", "title"]);
   const json = JSON.stringify(result);
   for (const secret of [ownerId, memberUserId, token, "owner", "share", "sessionId", "userId", "email"])
@@ -96,7 +100,43 @@ test("응답은 이 조율의 날짜인지 확인한 뒤 upsert 한 문장으로
     ],
     { onConflict: "member_id,poll_date_id" },
   ]);
-  expect(result).toEqual({ memberId: 1, answers: [{ pollDateId: 3, answer: "yes" }, { pollDateId: 4, answer: "maybe" }] });
+  expect(result).toEqual({ memberId: 1, memo: null, answers: [{ pollDateId: 3, answer: "yes" }, { pollDateId: 4, answer: "maybe" }] });
+  // memo를 보내지 않았으므로 poll_members는 바꾸지 않는다(기존 요청과 같은 호출 4번)
+  expect(mock.state.calls).toHaveLength(4);
+});
+
+const savedRows = ok([{ poll_date_id: 3, answer: "yes" }, { poll_date_id: 4, answer: "maybe" }]);
+
+test("memo를 보내면 공백을 지우고 이 조율의 해당 참여자 memo에 저장한다", async () => {
+  mock.state.results = [ok(pollRow()), ok(member()), ok([{ id: 3 }, { id: 4 }]), savedRows, ok(null)];
+  const result = await shared.respondToPoll(token, { ...body, memo: "  평일 저녁은 어려워요  " });
+  expect(mock.state.calls[4].table).toBe("poll_members");
+  expect(opsOf(4, "update")).toEqual([[{ memo: "평일 저녁은 어려워요" }]]);
+  expect(opsOf(4, "eq")).toEqual([["id", 1], ["poll_id", 7]]);
+  expect(result.memo).toBe("평일 저녁은 어려워요");
+});
+
+test("memo를 빈 문자열로 보내면 null로 비운다", async () => {
+  mock.state.results = [ok(pollRow()), ok(member(null, "예전 메모")), ok([{ id: 3 }, { id: 4 }]), savedRows, ok(null)];
+  const result = await shared.respondToPoll(token, { ...body, memo: "   " });
+  expect(opsOf(4, "update")).toEqual([[{ memo: null }]]);
+  expect(result.memo).toBeNull();
+});
+
+test("memo를 보내지 않으면 기존 memo를 그대로 두고 돌려준다", async () => {
+  mock.state.results = [ok(pollRow()), ok(member(null, "예전 메모")), ok([{ id: 3 }, { id: 4 }]), savedRows];
+  const result = await shared.respondToPoll(token, body);
+  expect(mock.state.calls.some((call, i) => call.table === "poll_members" && opsOf(i, "update").length > 0)).toBe(false);
+  expect(result.memo).toBe("예전 메모");
+});
+
+test("memo 500자는 저장하고 501자는 DB 호출 없이 400이다", async () => {
+  mock.state.results = [ok(pollRow()), ok(member()), ok([{ id: 3 }, { id: 4 }]), savedRows, ok(null)];
+  await expect(shared.respondToPoll(token, { ...body, memo: "가".repeat(500) })).resolves.toMatchObject({ memo: "가".repeat(500) });
+  mock.reset();
+  for (const memo of ["가".repeat(501), 123, null])
+    await expect(shared.respondToPoll(token, { ...body, memo })).rejects.toMatchObject({ statusCode: 400 });
+  expect(mock.state.calls).toHaveLength(0);
 });
 
 test("다른 조율의 날짜가 섞이면 400이고 저장하지 않는다", async () => {
@@ -105,8 +145,21 @@ test("다른 조율의 날짜가 섞이면 400이고 저장하지 않는다", as
   expect(mock.state.calls).toHaveLength(3);
 });
 
+// pollDateId가 1..count인 응답 count개
+const manyAnswers = (count: number) =>
+  Array.from({ length: count }, (_, i) => ({ pollDateId: i + 1, answer: "yes" }));
+
+test("응답 93개(후보 날짜 최대)는 한 번에 저장한다", async () => {
+  const dateRows = manyAnswers(93).map((item) => ({ id: item.pollDateId }));
+  const saved = manyAnswers(93).map((item) => ({ poll_id: 7, member_id: 1, poll_date_id: item.pollDateId, answer: "yes" }));
+  mock.state.results = [ok(pollRow()), ok(member()), ok(dateRows), ok(saved)];
+  const result = await shared.respondToPoll(token, { memberId: 1, answers: manyAnswers(93) });
+  expect(result.answers).toHaveLength(93);
+});
+
 test.each([
   ["memberId 없음", { answers: body.answers }],
+  ["answers 94개", { memberId: 1, answers: manyAnswers(94) }],
   ["answers 0개", { memberId: 1, answers: [] }],
   ["잘못된 answer", { memberId: 1, answers: [{ pollDateId: 3, answer: "ok" }] }],
   ["중복 날짜", { memberId: 1, answers: [{ pollDateId: 3, answer: "yes" }, { pollDateId: 3, answer: "no" }] }],

@@ -50,6 +50,14 @@ export async function getSharedPoll(token: unknown) {
 
 const answers = ["yes", "no", "maybe"] as const;
 
+/** 선택 항목 memo: 보내지 않으면 undefined(변경 안 함), 빈 문자열이면 null(비움), 그 외 앞뒤 공백 제거 후 500자 이하. */
+function memoField(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.trim().length > 500)
+    throw new HttpError(400, "memo는 500자 이하의 문자열이어야 합니다.");
+  return value.trim() || null;
+}
+
 /**
  * 비회원도 멤버 이름을 골라 날짜별 가능 여부를 저장합니다(A안: 같은 브라우저에서 본인 응답 수정용).
  * 회원이 편입한 멤버는 그 회원이 로그인했을 때만 바꿀 수 있습니다.
@@ -57,8 +65,9 @@ const answers = ["yes", "no", "maybe"] as const;
 export async function respondToPoll(token: unknown, body: unknown, user?: AppUser) {
   const input = objectBody(body);
   const memberId = requiredId(input.memberId, "memberId");
-  if (!Array.isArray(input.answers) || input.answers.length < 1 || input.answers.length > 31)
-    throw new HttpError(400, "answers는 1~31개의 배열이어야 합니다.");
+  // 후보 날짜 한도(93개)와 같게, 한 번에 모든 날짜에 응답할 수 있게 합니다.
+  if (!Array.isArray(input.answers) || input.answers.length < 1 || input.answers.length > 93)
+    throw new HttpError(400, "answers는 1~93개의 배열이어야 합니다.");
   const items = input.answers.map((value, i) => {
     const item = objectBody(value);
     return {
@@ -68,6 +77,7 @@ export async function respondToPoll(token: unknown, body: unknown, user?: AppUse
   });
   if (new Set(items.map((item) => item.pollDateId)).size !== items.length)
     throw new HttpError(400, "같은 날짜에 대한 응답이 중복되었습니다.");
+  const memo = memoField(input.memo);
 
   const poll = await findPollByToken(token);
   if (poll.status !== "open")
@@ -98,8 +108,18 @@ export async function respondToPoll(token: unknown, body: unknown, user?: AppUse
     )
     .select("*");
   if (error) throwDatabaseError(error);
+  // memo를 보낸 경우에만 바꿉니다(빈 문자열이면 비움). 보내지 않으면 기존 메모를 그대로 둡니다.
+  if (memo !== undefined) {
+    const { error: memoError } = await getSupabase()
+      .from("poll_members")
+      .update({ memo })
+      .eq("id", member.id)
+      .eq("poll_id", poll.id);
+    if (memoError) throwDatabaseError(memoError);
+  }
   return {
     memberId: member.id,
+    memo: memo === undefined ? member.memo ?? null : memo,
     answers: (data ?? []).map((row) => ({ pollDateId: row.poll_date_id, answer: row.answer })),
   };
 }

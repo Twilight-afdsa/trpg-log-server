@@ -56,6 +56,7 @@ export type PollMemberRow = {
   poll_id: number;
   name: string;
   user_id: string | null;
+  memo: string | null;
   created_at: string;
 };
 export type PollResponseRow = {

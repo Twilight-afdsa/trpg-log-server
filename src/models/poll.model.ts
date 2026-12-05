@@ -18,9 +18,9 @@ export function pollResponse(row: PollRow) {
   };
 }
 
-// 멤버의 회원 계정 ID(user_id)는 내보내지 않고, 회원이 편입했는지만 알려 줍니다.
+// 멤버의 회원 계정 ID(user_id)는 내보내지 않고, 회원이 편입했는지만 알려 줍니다. memo는 참여자가 남긴 메모(없으면 null)입니다.
 export function pollMemberResponse(row: PollMemberRow) {
-  return { id: row.id, name: row.name, claimed: row.user_id !== null };
+  return { id: row.id, name: row.name, claimed: row.user_id !== null, memo: row.memo ?? null };
 }
 
 export function pollAnswerResponse(row: PollResponseRow) {
