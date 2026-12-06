@@ -152,6 +152,38 @@ export async function listPublicRecords(query: Record<string, unknown>) {
   return (data ?? []).map((row) => publicRecordResponse(row));
 }
 
+/**
+ * 공개 프로필(GET /api/profiles/:id)에 붙는 그 사용자의 공개 기록입니다.
+ * - owner_id = 프로필 사용자로 거르므로 다른 사용자의 기록이 섞이지 않습니다.
+ * - visibility = public만 읽습니다. 보호(protected)·비공개(private) 글은 잠긴 형태로도 넣지 않습니다.
+ * - 일정 없이 세션에만 연결된 기록도 포함하고, 세션 단위로 묶을 수 있게 sessionTitle을 붙입니다.
+ *   세션 이름도 같은 owner의 세션에서만 찾습니다. 일정 제목은 비공개 일정일 수 있어 넣지 않습니다.
+ */
+export async function listOwnerPublicRecords(ownerId: string) {
+  const db = getSupabase();
+  const { data, error } = await db
+    .from("records")
+    .select(publicColumns)
+    .eq("owner_id", ownerId)
+    .eq("visibility", "public")
+    .order("created_at", { ascending: false })
+    .limit(PUBLIC_LIST_LIMIT);
+  if (error) throwDatabaseError(error);
+  // DB 조건과 별개로 한 번 더 걸러, 혹시라도 public이 아닌 행은 응답에 넣지 않습니다.
+  const rows = (data ?? []).filter((row) => row.visibility === "public");
+  const sessionIds = [...new Set(rows.map((row) => row.session_id).filter((id): id is number => id !== null))];
+  const titles = new Map<number, string>();
+  if (sessionIds.length) {
+    const sessions = await db.from("sessions").select("id,title").eq("owner_id", ownerId).in("id", sessionIds);
+    if (sessions.error) throwDatabaseError(sessions.error);
+    for (const session of sessions.data ?? []) titles.set(session.id, session.title);
+  }
+  return rows.map((row) => ({
+    ...publicRecordResponse(row),
+    sessionTitle: row.session_id === null ? null : titles.get(row.session_id) ?? null,
+  }));
+}
+
 async function findViewableRecord(id: string) {
   const { data, error } = await getSupabase()
     .from("records")

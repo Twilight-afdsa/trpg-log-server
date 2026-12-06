@@ -7,6 +7,7 @@ jest.mock("../src/services/categories.service");
 jest.mock("../src/services/sessions.service");
 jest.mock("../src/services/events.service");
 jest.mock("../src/services/polls.service");
+jest.mock("../src/services/records.service");
 import request from "supertest";
 import createApp from "../src/app";
 import { getSupabase } from "../src/config/supabase";
@@ -15,6 +16,7 @@ import * as categories from "../src/services/categories.service";
 import * as sessions from "../src/services/sessions.service";
 import * as events from "../src/services/events.service";
 import * as polls from "../src/services/polls.service";
+import * as records from "../src/services/records.service";
 import HttpError from "../src/utils/httpError";
 import { resetRateLimits } from "../src/middleware/rateLimit.middleware";
 import type { ProfileRow } from "../src/types/database.types";
@@ -181,20 +183,29 @@ test("프로필 수정은 검증한 사용자로 서비스를 호출한다", asy
 test("공개 프로필은 비회원도 조회하고, 로그인했다면 본인 판단용으로 조회자 ID를 넘긴다", async () => {
   const other = "22222222-2222-4222-8222-222222222222";
   const card = { id: other, name: "친구", avatar: "", mainRule: "CoC", playRole: "gm" as const, platforms: [], bio: "" };
+  const publicRecord = {
+    id: 7, sessionId: 3, eventId: null, visibility: "public" as const, createdAt: "", updatedAt: "",
+    locked: false as const, body: "세션 기록", sessionTitle: "검은 별 아래에서",
+  };
   jest.mocked(users.getPublicProfile).mockResolvedValue(card);
+  jest.mocked(records.listOwnerPublicRecords).mockResolvedValue([publicRecord]);
   const guest = await request(app).get(`/api/profiles/${other}`);
   expect(guest.status).toBe(200);
   expect(guest.headers["cache-control"]).toBe("no-store");
-  expect(guest.body).toEqual({ success: true, data: { user: card } });
+  // 기존 user 필드는 그대로이고 records만 추가됩니다. 기록은 조회한 프로필 ID(owner)로 찾습니다.
+  expect(guest.body).toEqual({ success: true, data: { user: card, records: [publicRecord] } });
   expect(users.getPublicProfile).toHaveBeenLastCalledWith(other, undefined);
+  expect(records.listOwnerPublicRecords).toHaveBeenLastCalledWith(other);
   expect(client.auth.getUser).not.toHaveBeenCalled();
 
   await request(app).get(`/api/profiles/${profile.id}`).set("Authorization", "Bearer token");
   expect(users.getPublicProfile).toHaveBeenLastCalledWith(profile.id, profile.id);
 
   jest.mocked(users.getPublicProfile).mockRejectedValue(new HttpError(404, "사용자를 찾을 수 없습니다."));
+  jest.mocked(records.listOwnerPublicRecords).mockClear();
   const hidden = await request(app).get(`/api/profiles/${other}`);
   expect(hidden.status).toBe(404);
+  expect(records.listOwnerPublicRecords).not.toHaveBeenCalled();
   expect(hidden.body).toMatchObject({ success: false, error: { message: "사용자를 찾을 수 없습니다." } });
 });
 test("공개 프로필 조회는 IP당 1분에 60번을 넘으면 429다", async () => {
@@ -202,6 +213,7 @@ test("공개 프로필 조회는 IP당 1분에 60번을 넘으면 429다", async
   jest.mocked(users.getPublicProfile).mockResolvedValue({
     id: other, name: "친구", avatar: "", mainRule: "", playRole: "both", platforms: [], bio: "",
   });
+  jest.mocked(records.listOwnerPublicRecords).mockResolvedValue([]);
   for (let i = 0; i < 60; i += 1)
     expect((await request(app).get(`/api/profiles/${other}`)).status).toBe(200);
   expect((await request(app).get(`/api/profiles/${other}`)).status).toBe(429);

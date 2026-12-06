@@ -37,6 +37,29 @@ function requiredId(value: unknown, field: string) {
   return id;
 }
 
+/**
+ * 확정된 조율이 만든 일정의 날짜·시각만 돌려줍니다(confirm_poll이 events.poll_id를 채움). 확정 전이면 조회하지 않고 [].
+ * 날짜·시작·종료 열만 읽으므로 제목·카테고리·세션·공개 여부 같은 방장의 일정 정보는 응답에 들어가지 않습니다.
+ * owner_id도 조율 주인으로 한 번 더 걸러 다른 사람의 일정이 섞이지 않게 합니다.
+ */
+async function loadConfirmedDates(poll: { id: number; owner_id: string; status: string }) {
+  if (poll.status !== "confirmed") return [];
+  const { data, error } = await getSupabase()
+    .from("events")
+    .select("event_date,start_time,end_time")
+    .eq("poll_id", poll.id)
+    .eq("owner_id", poll.owner_id)
+    .order("event_date", { ascending: true })
+    .order("start_time", { ascending: true });
+  if (error) throwDatabaseError(error);
+  // DB time('HH:MM:SS')을 일정 API와 같은 'HH:MM'으로 맞춥니다.
+  return (data ?? []).map((row) => ({
+    date: row.event_date,
+    startTime: row.start_time.slice(0, 5),
+    endTime: row.end_time === null ? null : row.end_time.slice(0, 5),
+  }));
+}
+
 export async function getSharedPoll(token: unknown) {
   const poll = await findPollByToken(token);
   const parts = await loadPollParts(poll.id);
@@ -45,6 +68,7 @@ export async function getSharedPoll(token: unknown) {
     status: poll.status,
     ...parts,
     allYesDates: parts.dates.filter((date) => date.allYes).map((date) => date.date),
+    confirmedDates: await loadConfirmedDates(poll),
   };
 }
 

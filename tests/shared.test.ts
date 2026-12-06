@@ -57,10 +57,45 @@ test("공유 조회 응답에는 owner_id·조율 id·세션 id·token·회원 I
     { id: 1, name: "A", claimed: true, memo: "주말만 가능" },
     { id: 2, name: "B", claimed: false, memo: null },
   ]);
-  expect(Object.keys(result).sort()).toEqual(["allYesDates", "dates", "members", "responses", "status", "title"]);
+  expect(Object.keys(result).sort()).toEqual(["allYesDates", "confirmedDates", "dates", "members", "responses", "status", "title"]);
+  // 확정 전에는 일정 테이블을 읽지 않고 빈 배열입니다.
+  expect(result.confirmedDates).toEqual([]);
+  expect(mock.state.calls.map((c) => c.table)).not.toContain("events");
   const json = JSON.stringify(result);
   for (const secret of [ownerId, memberUserId, token, "owner", "share", "sessionId", "userId", "email"])
     expect(json).not.toContain(secret);
+});
+
+test("확정된 조율은 그 조율 일정(poll_id·owner_id 기준)의 날짜·시각만 confirmedDates로 준다", async () => {
+  mock.state.results = [
+    ok(pollRow("confirmed")),
+    ok([{ id: 3, poll_id: 7, poll_date: "2027-01-02" }]),
+    ok([member()]),
+    ok([]),
+    // 일정 테이블에서는 날짜·시각 열만 읽습니다(아래 select 검사). 다른 열이 와도 응답에 넣지 않는지 함께 봅니다.
+    ok([
+      { event_date: "2027-01-02", start_time: "20:00:00", end_time: "23:00:00", title: "방장 일정 제목", category_id: 5, session_id: 3 },
+      { event_date: "2027-01-09", start_time: "19:30:00", end_time: null },
+    ]),
+  ];
+  const result = await shared.getSharedPoll(token);
+  const eventsCall = mock.state.calls.findIndex((c) => c.table === "events");
+  expect(opsOf(eventsCall, "select")).toEqual([["event_date,start_time,end_time"]]);
+  // 이 조율의 일정만(poll_id), 조율 주인 것만(owner_id): 다른 조율·다른 사람 일정이 섞이지 않습니다.
+  expect(opsOf(eventsCall, "eq")).toEqual([["poll_id", 7], ["owner_id", ownerId]]);
+  expect(result.confirmedDates).toEqual([
+    { date: "2027-01-02", startTime: "20:00", endTime: "23:00" },
+    { date: "2027-01-09", startTime: "19:30", endTime: null },
+  ]);
+  const json = JSON.stringify(result);
+  for (const secret of ["방장 일정 제목", "category", "session", ownerId, "memo\":\"", "title\":\"방장"])
+    expect(json).not.toContain(secret);
+  expect(result.title).toBe("1월 조율");
+});
+
+test("확정됐지만 만든 일정이 없으면(모두 삭제 등) confirmedDates는 빈 배열이다", async () => {
+  mock.state.results = [ok(pollRow("confirmed")), ok([]), ok([]), ok([]), ok([])];
+  expect((await shared.getSharedPoll(token)).confirmedDates).toEqual([]);
 });
 
 test("없는 token은 404다", async () => {

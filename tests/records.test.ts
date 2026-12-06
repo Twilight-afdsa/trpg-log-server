@@ -323,3 +323,55 @@ test("본인 기록 관리 주소는 여전히 로그인이 필요하다", async
   expect((await request(app).get("/api/records")).status).toBe(401);
   expect((await request(app).get("/api/records/7")).status).toBe(401);
 });
+
+// ───────────── 공개 프로필의 공개 기록 ─────────────
+test("프로필 공개 기록은 owner·public 조건으로만 읽고 세션에만 연결된 기록도 세션 이름과 함께 준다", async () => {
+  mock.state.results = [
+    ok([
+      publicRow({ id: 7, session_id: 3, event_id: null, body: "세션에만 연결된 기록" }),
+      publicRow({ id: 8, session_id: null, event_id: 5, body: "일정 기록" }),
+      publicRow({ id: 9, session_id: 4, event_id: 6, body: "세션·일정 기록" }),
+    ]),
+    ok([{ id: 3, title: "검은 별 아래에서" }, { id: 4, title: "단편" }]),
+  ];
+  const result = await records.listOwnerPublicRecords(ownerId);
+  expect(tables()).toEqual(["records", "sessions"]);
+  expect(opsOf(0, "select")[0][0]).not.toMatch(/owner_id|password_hash|\*/);
+  expect(opsOf(0, "eq")).toEqual([["owner_id", ownerId], ["visibility", "public"]]);
+  expect(namesOf(0)).not.toContain("in"); // protected를 함께 읽는 공개 목록과 달리 public만
+  // 세션 이름도 같은 owner의 세션에서만 찾습니다(다른 사용자 세션 이름이 섞이지 않음).
+  expect(opsOf(1, "eq")).toEqual([["owner_id", ownerId]]);
+  expect(opsOf(1, "in")).toEqual([["id", [3, 4]]]);
+  expect(result.map((r) => [r.id, r.sessionTitle])).toEqual([[7, "검은 별 아래에서"], [8, null], [9, "단편"]]);
+  // 기존 공개 기록 응답 필드는 그대로 있고 sessionTitle만 추가됩니다.
+  expect(result[0]).toEqual({
+    id: 7, sessionId: 3, eventId: null, visibility: "public", createdAt: expect.any(String), updatedAt: expect.any(String),
+    locked: false, body: "세션에만 연결된 기록", sessionTitle: "검은 별 아래에서",
+  });
+  expect(JSON.stringify(result)).not.toMatch(leaks);
+});
+
+test("프로필 공개 기록에는 보호·비공개 글이 잠긴 형태로도 들어가지 않는다", async () => {
+  // DB 조건이 public이지만, 혹시 다른 행이 와도 응답에서 한 번 더 걸러지는지 확인합니다.
+  mock.state.results = [
+    ok([
+      publicRow({ id: 1, session_id: 3, body: "공개 본문" }),
+      publicRow({ id: 2, session_id: 3, visibility: "protected", body: "보호 본문" }),
+      publicRow({ id: 3, session_id: 3, visibility: "private", body: "비공개 본문" }),
+    ]),
+    ok([{ id: 3, title: "세션" }]),
+  ];
+  const result = await records.listOwnerPublicRecords(ownerId);
+  expect(result.map((r) => r.id)).toEqual([1]);
+  expect(JSON.stringify(result)).not.toMatch(/보호 본문|비공개 본문|locked":true/);
+});
+
+test("프로필 공개 기록이 없거나 세션 연결이 없으면 세션 테이블을 읽지 않는다", async () => {
+  mock.state.results = [ok([])];
+  expect(await records.listOwnerPublicRecords(ownerId)).toEqual([]);
+  expect(tables()).toEqual(["records"]);
+  mock.reset();
+  mock.state.results = [ok([publicRow({ id: 2, session_id: null, event_id: 5 })])];
+  expect((await records.listOwnerPublicRecords(ownerId))[0]).toMatchObject({ id: 2, sessionTitle: null });
+  expect(tables()).toEqual(["records"]);
+});
