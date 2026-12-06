@@ -121,9 +121,45 @@ test("빈 DB에 테이블 9개를 만들고 재실행해도 데이터·프로필
   }
 });
 
-test("seed.sql은 아무 데이터도 넣지 않는다", async () => {
+test("seed.sql은 관리자가 없으면 아무 데이터도 넣지 않는다", async () => {
+  // beforeEach는 프로필이 하나도 없을 때 seed를 실행합니다.
   for (const table of tables.filter((t) => t !== "profiles"))
     assert.equal(await count(table), 0);
+  // 프로필은 있지만 관리자가 없거나(일반 사용자만), 관리자가 비활성이어도 넣지 않습니다.
+  await db.query("update public.profiles set user_type='user' where id=$1", [adminId]);
+  await db.exec(seed);
+  await db.query("update public.profiles set user_type='admin',is_active=false where id=$1", [adminId]);
+  await db.exec(seed);
+  assert.equal(await count("categories"), 0);
+  assert.equal(await count("sessions"), 0);
+});
+
+test("seed.sql은 관리자가 있고 테이블이 비어 있으면 샘플을 한 번만 넣는다", async () => {
+  await db.exec(seed);
+  await db.exec(seed);
+  const categories = await db.query<{ owner_id: string }>("select owner_id from public.categories");
+  const sessions = await db.query<{ owner_id: string; category_owner: string }>(
+    `select s.owner_id, c.owner_id as category_owner
+     from public.sessions s join public.categories c on c.id = s.category_id`,
+  );
+  assert.equal(categories.rows.length, 2);
+  assert.equal(sessions.rows.length, 1);
+  assert.ok(categories.rows.every((row) => row.owner_id === adminId));
+  assert.equal(sessions.rows[0].owner_id, adminId);
+  assert.equal(sessions.rows[0].category_owner, adminId);
+  assert.equal(await count("events"), 0);
+});
+
+test("seed.sql은 categories나 sessions에 데이터가 있으면 아무것도 바꾸지 않는다", async () => {
+  await db.query("insert into public.categories(owner_id,name,color) values ($1,'내 카테고리','#123456')", [userId]);
+  await db.exec(seed);
+  assert.equal(await count("categories"), 1);
+  assert.equal(await count("sessions"), 0);
+  await db.exec("truncate public.categories restart identity cascade");
+  await createSession();
+  await db.exec(seed);
+  assert.equal(await count("categories"), 0);
+  assert.equal(await count("sessions"), 1);
 });
 
 test("이메일·이름이 없는 네이버 OIDC 사용자도 UUID 프로필을 만들고 이름을 보완할 수 있다", async () => {
